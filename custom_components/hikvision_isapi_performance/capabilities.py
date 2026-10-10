@@ -75,6 +75,12 @@ __all__ = [
     "parse_dome_info",
     "parse_camera_usage",
     "parse_status_extras",
+    # v0.9 batch 2: runtime value-domain discovery for writable image
+    # controls. Domains differ per device (probed: WhiteBalanceRed max=255
+    # on IPC vs max=100 on NVR), so they must be read from each device's
+    # /Image/channels/{id}/capabilities and never hard-coded.
+    "parse_image_field_domain",
+    "parse_image_capabilities",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -761,4 +767,153 @@ def parse_status_extras(root: ET.Element | None) -> dict[str, Any]:
     out["cpu_description"] = cpu
     out["battery_allowance"] = _as_int(_text(root, ".//batteryAllowance"))
     out["video_rewriting_times"] = _as_int(_text(root, ".//videoRewritingTimes"))
+    return out
+
+
+# ── v0.9 batch 2: image value domains (writable-control groundwork) ──
+#
+# Why this exists: the user asked for image parameters to be *writable*.
+# A writable control needs a value domain — a select needs its option
+# list, a number needs min/max. Probed against the fleet
+# (fixtures_v09/*__I_imgcaps__*.xml):
+#
+#   1. The writable bulk endpoint ``/Image/channels/{id}`` carries only
+#      CURRENT values, no domains.
+#   2. Domains live ONLY in ``/Image/channels/{id}/capabilities``, as
+#      ``opt=`` / ``min=`` / ``max=`` attributes.
+#   3. Domains are DEVICE-SPECIFIC:
+#        WhiteBalanceRed        IPC max=255   vs   NVR max=100
+#        nightToDayFilterLevel  IPC 7 opts    vs   NVR 8 opts
+#        WhiteBalanceStyle      IPC "auto"    vs   NVR "auto1"/"auto2"
+#        ShutterLevel           IPC 21 stops  vs   NVR 22 stops
+#      ⇒ domains must be read from each device at runtime, never
+#        hard-coded. Hard-coding max=255 would offer NVR users values
+#        their device rejects.
+#
+# Path-awareness is essential: ``<mode>`` appears under WDR,
+# NoiseReduce and SupplementLight with DIFFERENT domains
+#   WDR/mode            close,open,auto
+#   NoiseReduce/mode    close,general,advanced
+#   SupplementLight/mode auto
+# A tag-name lookup (``.//mode``) would silently return whichever comes
+# first — which is exactly why ``_block`` above must NOT be reused here.
+
+# opt token sets that mean "this is a boolean", not an enumeration.
+_BOOL_TOKENS = frozenset({"true", "false"})
+
+
+def _domain_from_element(el: ET.Element) -> dict[str, Any] | None:
+    """Derive a value domain from one capabilities element, or None.
+
+    Returns None (meaning "not writable — do not build a control") when
+    the element carries no domain attributes, or when the domain offers
+    no real choice. Both cases were probed on the fleet:
+      * ``<focusDistanceMode opt="compatible"/>`` — a single option.
+        Building a select with one item is noise, not a control.
+      * ``<PTZ><enabled>true</enabled></PTZ>`` — no attributes at all.
+    """
+    opt = el.get("opt")
+    raw_min = el.get("min")
+    raw_max = el.get("max")
+
+    current_text = (el.text or "").strip()
+
+    if opt:
+        options = [o.strip() for o in opt.split(",") if o.strip()]
+        # A one-option "enumeration" leaves the user nothing to choose.
+        if len(options) < 2:
+            return None
+        lowered = {o.lower() for o in options}
+        if lowered <= _BOOL_TOKENS and lowered == _BOOL_TOKENS:
+            return {
+                "kind": "bool",
+                "current": _as_bool(current_text),
+            }
+        return {
+            "kind": "enum",
+            "options": options,
+            # Empty current value is legitimate: probed on NVR R17.17,
+            # ``<ImageFlipStyle opt="LEFTRIGHT,UPDOWN,CENTER"></ImageFlipStyle>``
+            # has a domain but no current selection. That is still a
+            # writable control (current=None), NOT an unwritable one.
+            "current": current_text or None,
+        }
+
+    if raw_min is not None and raw_max is not None:
+        lo = _as_int(raw_min)
+        hi = _as_int(raw_max)
+        if lo is None or hi is None or hi < lo:
+            return None
+        return {
+            "kind": "range",
+            "min": lo,
+            "max": hi,
+            "current": _as_int(current_text),
+        }
+
+    return None
+
+
+def parse_image_field_domain(
+    root: ET.Element | None, path: str
+) -> dict[str, Any] | None:
+    """Resolve ONE image field's domain by its exact path.
+
+    ``path`` is relative to the ``<ImageChannel>`` root, e.g.
+    ``"WDR/mode"``, ``"Sharpness/SharpnessLevel"``,
+    ``"NoiseReduce/GeneralMode/generalLevel"``.
+
+    Path-aware by construction: ``root.find("WDR/mode")`` cannot return
+    NoiseReduce's ``<mode>``, so the two same-named tags never get
+    confused (see the module-level note above).
+
+    Returns None when root is None (endpoint 403/failed), when the path
+    does not exist on this device (it simply lacks that feature), or when
+    the element offers no usable domain. Callers skip entity creation in
+    all three cases rather than building a control that cannot work.
+    """
+    if root is None or not path:
+        return None
+    el = root.find(path)
+    if el is None:
+        return None
+    return _domain_from_element(el)
+
+
+def parse_image_capabilities(
+    root: ET.Element | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Parse EVERY writable image field's domain in one pass.
+
+    Keyed by the same paths :func:`parse_image_field_domain` accepts, so
+    a caller can either ask for one field or take the whole map.
+
+    Deliberately a *generic* walk rather than a hard-coded field list:
+    the result contains exactly the fields THIS device advertises a
+    domain for. Probed consequence — NVR R17.17 lacks the whole Shutter
+    section that IPC 176.10 has, so it simply does not appear in the
+    map. No per-model field table to maintain, and no risk of building a
+    control for a field the device does not have.
+
+    Returns None when root is None (endpoint unavailable). An empty dict
+    is a legitimate result for a device whose capabilities expose no
+    writable domains at all.
+    """
+    if root is None:
+        return None
+
+    out: dict[str, dict[str, Any]] = {}
+
+    def walk(el: ET.Element, prefix: str) -> None:
+        for child in el:
+            tag = child.tag.split("}")[-1]  # strip namespace defensively
+            path = f"{prefix}{tag}"
+            domain = _domain_from_element(child)
+            if domain is not None:
+                out[path] = domain
+            # Descend regardless: domains live at various depths
+            # (NoiseReduce/GeneralMode/generalLevel is three levels down).
+            walk(child, path + "/")
+
+    walk(root, "")
     return out
