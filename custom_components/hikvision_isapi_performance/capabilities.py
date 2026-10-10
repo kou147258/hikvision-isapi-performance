@@ -81,6 +81,18 @@ __all__ = [
     # /Image/channels/{id}/capabilities and never hard-coded.
     "parse_image_field_domain",
     "parse_image_capabilities",
+    # v0.9 batch 3 — network / security configuration
+    "parse_qos_dscp",
+    "build_qos_body",
+    "QOS_DSCP_MIN",
+    "QOS_DSCP_MAX",
+    "parse_ddns",
+    "build_ddns_body",
+    "parse_snmp",
+    "build_snmp_body",
+    "parse_rtsp_certificate",
+    "parse_http_hosts",
+    "parse_time_extras",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -917,3 +929,362 @@ def parse_image_capabilities(
 
     walk(root, "")
     return out
+
+
+# ── 8. v0.9 batch 3: network / security configuration ───────────────
+#
+# These endpoints describe configuration that changes rarely, so the
+# coordinator probes them once in a background task (the motion-detection
+# pattern) instead of adding six GETs to every 30 s refresh.
+#
+# Two rules apply to every parser below:
+#
+#   * Credentials are never returned. SNMP readCommunity/writeCommunity are
+#     passwords, and DDNS deviceDomainName/userName plus httpHosts
+#     ipAddress/userName identify the user's own network. Omitting them at
+#     the parse layer means no entity can ever display them. The fleet makes
+#     this concrete: 176.10 has writeCommunity='publie' (a real value on the
+#     device, not a typo of 'public' — 176.12 has 'public').
+#   * None means "the endpoint did not report this", which is distinct from
+#     a reported 0/false. The tri-state discipline from v0.8 applies: a
+#     missing field must render unknown, never a fabricated default.
+#
+# Write-back builders follow build_motion_detection_body: parse the captured
+# document, mutate only the targeted node, serialize everything else back
+# unchanged. A hand-built minimal document would reset every omitted field.
+
+
+def _parsed_root(raw_xml: str) -> ET.Element | None:
+    """Parse a captured document, stripping the default namespace.
+
+    Mirrors isapi_client.get_xml(): production responses carry
+    ``xmlns="http://www.hikvision.com/ver20/XMLSchema"`` and plain tag
+    lookup only works after it is removed.
+    """
+    if not raw_xml or not raw_xml.strip():
+        return None
+    try:
+        return ET.fromstring(_strip_xmlns(raw_xml).strip())
+    except ET.ParseError:
+        return None
+
+
+def _local_tag(el: ET.Element) -> str:
+    return el.tag.rsplit("}", 1)[-1] if "}" in el.tag else el.tag
+
+
+# ── 8a. QoS / DSCP ──────────────────────────────────────────────────
+
+# DSCP is a 6-bit field by definition (RFC 2474). The fleet shows real
+# values of 0 (176.10/13/18/51) and 48/34/46 (176.12/16/17), so the domain
+# is not device-specific — but the *current* value is, hence parse-then-write.
+QOS_DSCP_MIN = 0
+QOS_DSCP_MAX = 63
+
+
+def parse_qos_dscp(root: ET.Element | None) -> list[dict[str, Any]] | None:
+    """Parse ``/System/network/QoS`` into one entry per traffic type.
+
+    Real shape (9 of 12 devices answer; 176.16/17/64/65/R17.17 do not)::
+
+        <DSCPList>
+          <DSCP><id>1</id><enabled>TRUE</enabled>
+                <priorityValue>0</priorityValue>
+                <trafficType>devicemanagement</trafficType></DSCP>
+          <DSCP>... commandcontrol ...</DSCP>
+          <DSCP>... video ...</DSCP>
+        </DSCPList>
+
+    This is a *list*, not a single toggle — three independent traffic
+    classes. ``enabled`` arrives as uppercase ``TRUE`` on every fleet
+    device; _as_bool is case-insensitive so both spellings parse.
+
+    Returns None when the endpoint failed, [] when it answered with
+    something other than a DSCPList (firmware variance). Callers gate on
+    None; an empty list legitimately yields no entities.
+    """
+    if root is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for block in root.findall("DSCP"):
+        out.append({
+            "id": _text(block, "id"),
+            "traffic_type": _text(block, "trafficType"),
+            "enabled": _as_bool(_text(block, "enabled")),
+            "priority_value": _as_int(_text(block, "priorityValue")),
+        })
+    return out
+
+
+def build_qos_body(
+    raw_xml: str,
+    *,
+    traffic_type: str,
+    priority_value: int | None = None,
+    enabled: bool | None = None,
+) -> str:
+    """Change one DSCP block, leaving the other traffic classes untouched.
+
+    Writes uppercase ``TRUE``/``FALSE`` because that is the spelling this
+    endpoint itself emits (DDNS and SNMP use lowercase — each builder
+    matches its own endpoint's convention rather than imposing one).
+
+    A ``traffic_type`` the device does not report is a no-op: creating a
+    block the firmware never advertised would invite a 400 on PUT.
+    """
+    if priority_value is None and enabled is None:
+        raise ValueError(
+            "build_qos_body needs priority_value and/or enabled"
+        )
+    if priority_value is not None and not (
+        QOS_DSCP_MIN <= priority_value <= QOS_DSCP_MAX
+    ):
+        raise ValueError(
+            f"priority_value {priority_value} outside "
+            f"{QOS_DSCP_MIN}..{QOS_DSCP_MAX}"
+        )
+    root = _parsed_root(raw_xml)
+    if root is None:
+        raise ValueError("build_qos_body needs the captured QoS document")
+
+    for block in root.findall("DSCP"):
+        if _text(block, "trafficType") != traffic_type:
+            continue
+        if priority_value is not None:
+            node = block.find("priorityValue")
+            if node is None:
+                node = ET.SubElement(block, "priorityValue")
+            node.text = str(priority_value)
+        if enabled is not None:
+            node = block.find("enabled")
+            if node is None:
+                node = ET.Element("enabled")
+                block.insert(0, node)
+            node.text = "TRUE" if enabled else "FALSE"
+
+    return ET.tostring(root, encoding="unicode")
+
+
+# ── 8b. DDNS ────────────────────────────────────────────────────────
+
+
+def parse_ddns(root: ET.Element | None) -> list[dict[str, Any]] | None:
+    """Parse ``/System/network/ddns`` into one entry per DDNS block.
+
+    Block count is device-specific: 176.13 reports two (id=1,2), the other
+    six report one. ``provider`` is DynDNS on six devices and HiDDNS on
+    176.18. 176.18's block has **no** ``countryID`` child at all, so that
+    field must stay optional.
+
+    ``portNo`` is 0 on every fleet device — a real reported value, and
+    _as_int keeps it distinct from a missing field (None).
+
+    ``deviceDomainName`` and ``userName`` are deliberately absent from the
+    result: they are the user's DDNS account identity.
+    """
+    if root is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for block in root.findall("DDNS"):
+        out.append({
+            "id": _text(block, "id"),
+            "enabled": _as_bool(_text(block, "enabled")),
+            "provider": _text(block, "provider"),
+            "port_no": _as_int(_text(block, "portNo")),
+            "country_id": _as_int(_text(block, "countryID")),
+        })
+    return out
+
+
+def build_ddns_body(raw_xml: str, *, entry_id: str, enabled: bool) -> str:
+    """Toggle one DDNS entry, preserving provider/address/credentials.
+
+    176.13 has two entries, so targeting by ``entry_id`` matters: flipping
+    entry 2 must not touch entry 1.
+    """
+    root = _parsed_root(raw_xml)
+    if root is None:
+        raise ValueError("build_ddns_body needs the captured DDNS document")
+    for block in root.findall("DDNS"):
+        if _text(block, "id") != entry_id:
+            continue
+        node = block.find("enabled")
+        if node is None:
+            node = ET.Element("enabled")
+            block.insert(0, node)
+        node.text = "true" if enabled else "false"
+    return ET.tostring(root, encoding="unicode")
+
+
+# ── 8c. SNMP ────────────────────────────────────────────────────────
+
+# section key -> element tag, in document order
+_SNMP_SECTIONS = (
+    ("v1c", "SNMPv1c"),
+    ("v2c", "SNMPv2c"),
+    ("advanced", "SNMPAdvanced"),
+)
+
+
+def parse_snmp(root: ET.Element | None) -> dict[str, Any] | None:
+    """Parse ``/System/network/SNMP`` into per-version sections.
+
+    Real shape (6 of 12 devices)::
+
+        <SNMP>
+          <SNMPv1c><notificationEnabled>true</notificationEnabled>
+            <SNMPTrapReceiverList><SNMPTrapReceiver>...
+            <enabled>false</enabled>
+            <writeCommunity>publie</writeCommunity>
+            <readCommunity>public</readCommunity></SNMPv1c>
+          <SNMPv2c>...<enabled>true</enabled>...</SNMPv2c>
+          <SNMPAdvanced><localEngineID>...</localEngineID>
+            <SNMPUserList><SNMPUser/>...</SNMPUserList>
+            <enabled>false</enabled></SNMPAdvanced>
+          <listenPort>161</listenPort>
+        </SNMP>
+
+    ``readCommunity``/``writeCommunity`` are **access credentials** and are
+    never returned — see the module-level rule. Only their existence is
+    implied, through counts. On 176.10 the write community is literally
+    ``publie``, which is why nothing here may assume a default value.
+
+    Sections absent from a firmware are omitted from the result, so entity
+    creation is gated per device rather than producing permanent unknowns.
+    """
+    if root is None:
+        return None
+    sections: dict[str, dict[str, Any]] = {}
+    for key, tag in _SNMP_SECTIONS:
+        block = root.find(tag)
+        if block is None:
+            continue
+        entry: dict[str, Any] = {"enabled": _as_bool(_text(block, "enabled"))}
+        if key == "advanced":
+            entry["user_count"] = len(block.findall(".//SNMPUser"))
+        else:
+            entry["notification_enabled"] = _as_bool(
+                _text(block, "notificationEnabled")
+            )
+            entry["trap_receiver_count"] = len(
+                block.findall(".//SNMPTrapReceiver")
+            )
+        sections[key] = entry
+    return {
+        "sections": sections,
+        "listen_port": _as_int(_text(root, "listenPort")),
+    }
+
+
+def build_snmp_body(raw_xml: str, *, section: str, enabled: bool) -> str:
+    """Toggle one SNMP version, preserving communities and trap receivers.
+
+    Rebuilding this document by hand would wipe the user's trap receiver
+    list and community strings, so only the targeted ``enabled`` node is
+    touched.
+    """
+    tag = dict(_SNMP_SECTIONS).get(section)
+    if tag is None:
+        raise ValueError(f"unknown SNMP section {section!r}")
+    root = _parsed_root(raw_xml)
+    if root is None:
+        raise ValueError("build_snmp_body needs the captured SNMP document")
+    block = root.find(tag)
+    if block is None:
+        raise ValueError(f"device does not report SNMP section {section!r}")
+    node = block.find("enabled")
+    if node is None:
+        node = ET.Element("enabled")
+        block.insert(0, node)
+    node.text = "true" if enabled else "false"
+    return ET.tostring(root, encoding="unicode")
+
+
+# ── 8d. RTSP certificate ────────────────────────────────────────────
+
+
+def parse_rtsp_certificate(root: ET.Element | None) -> dict[str, Any] | None:
+    """Parse ``/Security/RTSP``, which returns **RTSPCertificate**.
+
+    Corrects an earlier assumption that this endpoint exposes an RTSP port.
+    The real payload is the streaming authentication mode (3 of 12 devices)::
+
+        <RTSPCertificate>
+          <certificateType>digest</certificateType>
+          <SecurityAlgorithm><algorithmType>MD5</algorithmType></SecurityAlgorithm>
+        </RTSPCertificate>
+
+    176.65 reports ``certificateType=digest/basic`` and has **no**
+    SecurityAlgorithm child, so algorithm_type must stay optional.
+
+    Returns None both when the endpoint failed and when it answered with an
+    unrelated document — a caller must not build a certificate sensor from
+    something that is not a certificate.
+    """
+    if root is None:
+        return None
+    if _local_tag(root) != "RTSPCertificate":
+        return None
+    return {
+        "certificate_type": _text(root, "certificateType"),
+        "algorithm_type": _text(root, ".//algorithmType"),
+    }
+
+
+# ── 8e. event push hosts ────────────────────────────────────────────
+
+
+def parse_http_hosts(root: ET.Element | None) -> list[dict[str, Any]] | None:
+    """Parse ``/Event/notification/httpHosts`` (all 12 devices answer).
+
+    Entry count varies: 176.10 and 176.12 report three hosts, 176.16/17 one.
+    On 176.10 the first entry points at ``:8123`` — the user's own Home
+    Assistant instance — so ``ipAddress``/``userName`` are never returned.
+
+    ``httpBroken`` is the valuable field here: it reports whether the device
+    considers this push destination unreachable. It is **inconsistently
+    present** — 176.10/12/16/17 have it, 176.13 has an ``ANPR`` child
+    instead — hence the tri-state: True/False when reported, None when the
+    firmware does not expose it at all. Conflating None with False would
+    claim "push healthy" on a device that never said so.
+    """
+    if root is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for block in root.findall("HttpHostNotification"):
+        broken_node = block.find("httpBroken")
+        out.append({
+            "id": _text(block, "id"),
+            "protocol_type": _text(block, "protocolType"),
+            "port_no": _as_int(_text(block, "portNo")),
+            "auth_method": _text(block, "httpAuthenticationMethod"),
+            "parameter_format": _text(block, "parameterFormatType"),
+            "broken": (
+                _as_bool(broken_node.text)
+                if broken_node is not None else None
+            ),
+        })
+    return out
+
+
+# ── 8f. /System/time extras ─────────────────────────────────────────
+
+
+def parse_time_extras(root: ET.Element | None) -> dict[str, Any] | None:
+    """Parse the ``/System/time`` fields v0.6.19 read but never exposed.
+
+    ``_parse_time`` in the coordinator already handles timeMode/localTime/
+    timeZone; these three are additional and inconsistently present:
+    176.13 alone reports satelliteInterval/carrierInterval (both 1440),
+    R17.17 alone reports windowsZone ("China Standard Time").
+
+    All three stay None on the other devices — an empty result is normal,
+    not an error, and each entity is gated on the field being present.
+    """
+    if root is None:
+        return None
+    return {
+        "satellite_interval": _as_int(_text(root, "satelliteInterval")),
+        "carrier_interval": _as_int(_text(root, "carrierInterval")),
+        "windows_zone": _text(root, "windowsZone"),
+    }
