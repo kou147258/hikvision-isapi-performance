@@ -112,6 +112,21 @@ tests/fixtures_v08/*Q_scheme*
 /adjudicate_*.py
 /drill_*.py
 /rewrite_*.py
+# Added 2026-10-11 after the MAC-variant audit: these six prefixes cover the
+# one-off audit / analysis / remediation-planning scripts written during v0.9.
+# Several embed the REAL identifiers they hunt for — audit_mac_variants.py and
+# audit_privacy_full.py hard-code real serial/MAC/name needles pulled from
+# ../sanitize_map.local.json, so committing any of them would re-publish exactly
+# what the sanitizing pass removed (the same trap v0.8 hit with sanitize_scan.py,
+# documented above). All anchored with a leading slash: repo-root only, they must
+# NOT reach into tests/ where test_v09_*.py IS tracked.
+/audit_*.py
+/dump_*.py
+/final_*.py
+/finalize_*.py
+/measure_*.py
+/plan_*.py
+/remediate_*.py
 # v0.9 local artifacts: probe outputs, drill clones, scan reports.
 /probe_captures_v09/
 /_rewrite_drill_*/
