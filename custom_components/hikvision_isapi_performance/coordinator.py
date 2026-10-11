@@ -58,6 +58,8 @@ from .const import (
     ISAPI_CONTENT_MGMT_SEARCH,
     ISAPI_CONTENT_MGMT_STORAGE,
     ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS,
+    ISAPI_IMAGE_CHANNELS,
+    ISAPI_IMAGE_CHANNELS_CAPABILITIES,
     ISAPI_INPUT_PROXY_CHANNELS,
     ISAPI_INPUT_PROXY_CHANNELS_STATUS,
     ISAPI_SECURITY_RTSP,
@@ -70,6 +72,7 @@ from .const import (
     ISAPI_SYSTEM_NETWORK_QOS,
     ISAPI_SYSTEM_NETWORK_SNMP,
     ISAPI_SYSTEM_STATUS,
+    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS,
     ISAPI_SYSTEM_STORAGE_HARDDISKS,
     ISAPI_SYSTEM_TIME,
     ISAPI_SYSTEM_VIDEO_INPUTS_CHANNELS_MOTION_DETECTION,
@@ -1646,6 +1649,34 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         # unknowns.
         self.network_config: dict[str, dict[str, Any]] = {}
         self._network_probe_done = False
+        # v0.9 batch 4: writable image configuration, keyed by channel id.
+        #
+        # Per channel, unlike network_config which is device-global. Each
+        # entry pairs TWO documents: the current config (whole-document
+        # /Image/channels/{id}, whose value is what the field is set to) and
+        # the capabilities (/Image/channels/{id}/capabilities, whose value is
+        # what the device allows). Batch 2 proved the domain is
+        # device-specific — WhiteBalanceRed is max=255 on an IPC but max=100
+        # on the NVR, and R17.17 has no Shutter section at all — so a control
+        # built without the capabilities document would offer ranges the
+        # device rejects.
+        #
+        # ``_raw_xml`` holds the whole config document so a write mutates it
+        # in place: emitting a minimal body would reset the user's other 30+
+        # image settings to defaults.
+        #
+        # A channel key is absent when the endpoint 403s or the firmware has
+        # no Image endpoint at all (176.65), so no control is built there.
+        self.image_config: dict[str, dict[str, Any]] = {}
+        self._image_probe_done = False
+        # v0.9 batch 4: two-way audio channels. All 12 devices answer, but
+        # the fields do not line up: 9 IPCs have speakerVolume (only 4 also
+        # have microphoneVolume), while the 3 recorders expose id/enabled/
+        # compressionType only, and channel count is 1, 2 or 3 depending on
+        # the device. So volume sliders are gated per channel AND per field;
+        # recorders get enable switches only.
+        self.audio_config: dict[str, Any] = {}
+        self._audio_probe_done = False
         # v0.8: cross-entry duplicate detection (see dedup.py). Channel
         # ids on THIS device whose hardware is also configured as its own
         # entry — probed on the fleet: 9 of NVR 176.64's 13 channels have
@@ -2028,6 +2059,224 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         if entry is None:
             return ""
         return entry.get("_raw_xml", "")
+
+    # ---- v0.9 batch 4: image config + two-way audio probe ----
+
+    async def async_probe_image_config(self) -> None:
+        """Probe per-channel image config + its capabilities document once.
+
+        Two documents per channel, and both are required:
+
+          * ``/Image/channels/{id}``             — current values (30+ fields)
+          * ``/Image/channels/{id}/capabilities`` — allowed value domains
+
+        Batch 2 established that domains are device-specific (WhiteBalanceRed
+        max=255 on IPC vs max=100 on NVR; R17.17 has no Shutter section), so
+        a control built from the config document alone would offer ranges the
+        device rejects. Conversely a control built from capabilities alone
+        would not know the current setting. A channel is cached only when
+        BOTH documents parsed, because half a pair cannot drive a control.
+
+        Not part of the 30 s poll: 2 requests per channel per cycle would be
+        26 extra requests on a 13-channel NVR, for image settings that change
+        only when the user changes them.
+
+        Silent on 4xx — 176.65 has no Image endpoint at all, and 176.51
+        returns PUT_403 on the whole-document write. Those channels simply
+        get no cache entry and therefore no controls.
+        """
+        if self._image_probe_done:
+            return
+        self._image_probe_done = True
+
+        channel_ids = [
+            str(ch.get("id", "")).strip()
+            for ch in self.channels
+            if str(ch.get("id", "")).strip()
+        ]
+        if not channel_ids:
+            return
+
+        probed = 0
+        try:
+            async with self._make_client() as client:
+                for cid in channel_ids:
+                    if await self._probe_image_channel(client, cid):
+                        probed += 1
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.info("%s image-config probe aborted (%s)", self._host, exc)
+
+        if probed:
+            self.async_update_listeners()
+            _LOGGER.info(
+                "%s image config probed for %d/%d channel(s)",
+                self._host, probed, len(channel_ids),
+            )
+
+    async def _probe_image_channel(
+        self, client: ISAPIClient, channel_id: str
+    ) -> bool:
+        """Fetch + cache both image documents for one channel. Silent on 4xx.
+
+        Returns True only when the pair is complete.
+        """
+        cfg_path = ISAPI_IMAGE_CHANNELS.format(id=channel_id)
+        caps_path = ISAPI_IMAGE_CHANNELS_CAPABILITIES.format(id=channel_id)
+        try:
+            cfg_root = await client.get_xml(cfg_path)
+            caps_root = await client.get_xml(caps_path)
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            # 403 on devices without the Image endpoint (176.65) or that
+            # refuse the whole-document write (176.51). Not a warning: this
+            # is normal for part of the fleet.
+            _LOGGER.debug(
+                "%s image config ch %s unavailable: %s",
+                self._host, channel_id, exc,
+            )
+            return False
+
+        values = _caps.parse_image_channel(cfg_root)
+        domains = _caps.parse_image_capabilities(caps_root)
+        if values is None or domains is None:
+            return False
+
+        try:
+            raw = ET.tostring(cfg_root, encoding="unicode")
+        except Exception:  # noqa: BLE001 - raw is best-effort
+            raw = ""
+        self.image_config[channel_id] = {
+            "values": values,
+            "domains": domains,
+            "_raw_xml": raw,
+        }
+        return True
+
+    async def async_refresh_image_config(
+        self, channel_id: str | None = None
+    ) -> None:
+        """Re-read one (or all) channel's image documents after a PUT.
+
+        Refreshing BOTH documents matters: the write may have been clamped or
+        normalised by the device, and ``_raw_xml`` is the base for the next
+        write — a stale base would revert an out-of-band change the user made
+        in the camera's own web UI.
+
+        ``channel_id=None`` re-probes every cached channel.
+        """
+        ids = (
+            [str(channel_id)] if channel_id is not None
+            else list(self.image_config)
+        )
+        if not ids:
+            return
+        try:
+            async with self._make_client() as client:
+                for cid in ids:
+                    await self._probe_image_channel(client, cid)
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.debug("%s image-config readback failed: %s", self._host, exc)
+            return
+        self.async_update_listeners()
+
+    def image_channel_entry(self, channel_id: str) -> dict[str, Any] | None:
+        """Cached image documents for one channel, or None when unprobed."""
+        return self.image_config.get(str(channel_id))
+
+    def image_field_domain(
+        self, channel_id: str, path: str
+    ) -> dict[str, Any] | None:
+        """Allowed value domain for one image field on one channel.
+
+        None means "no control should exist" — either the channel was never
+        probed, or this device does not advertise a domain for that field
+        (R17.17 advertises no Shutter section at all).
+        """
+        entry = self.image_config.get(str(channel_id))
+        if entry is None:
+            return None
+        return (entry.get("domains") or {}).get(path)
+
+    def image_field_value(self, channel_id: str, path: str) -> Any:
+        """Current value for one image field, or None when not reported."""
+        entry = self.image_config.get(str(channel_id))
+        if entry is None:
+            return None
+        return (entry.get("values") or {}).get(path)
+
+    def image_config_raw(self, channel_id: str) -> str:
+        """Captured whole-document XML for one channel, or "" when absent."""
+        entry = self.image_config.get(str(channel_id))
+        if entry is None:
+            return ""
+        return entry.get("_raw_xml", "")
+
+    async def async_probe_two_way_audio(self) -> None:
+        """Probe ``/System/TwoWayAudio/channels`` once.
+
+        All 12 fleet devices answer, but the field set does not line up: 9
+        IPCs report speakerVolume (only 4 of those also report
+        microphoneVolume), while the 3 recorders report id/enabled/
+        compressionType only, and channel count is 1 (IPCs), 2 (176.64/65)
+        or 3 (R17.17). Caching the parsed list lets platforms gate volume
+        sliders per channel AND per field, so recorders get enable switches
+        without permanently-unknown sliders.
+        """
+        if self._audio_probe_done:
+            return
+        self._audio_probe_done = True
+
+        try:
+            async with self._make_client() as client:
+                root = await client.get_xml(
+                    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS
+                )
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.debug("%s two-way audio unavailable: %s", self._host, exc)
+            return
+
+        parsed = _caps.parse_two_way_audio(root)
+        if parsed is None:
+            return
+        try:
+            raw = ET.tostring(root, encoding="unicode")
+        except Exception:  # noqa: BLE001 - raw is best-effort
+            raw = ""
+        self.audio_config = {"parsed": parsed, "_raw_xml": raw}
+        self.async_update_listeners()
+        _LOGGER.info(
+            "%s two-way audio probed: %d channel(s)", self._host, len(parsed)
+        )
+
+    async def async_refresh_two_way_audio(self) -> None:
+        """Re-read two-way audio config after a PUT, then wake platforms."""
+        try:
+            async with self._make_client() as client:
+                root = await client.get_xml(
+                    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS
+                )
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.debug(
+                "%s two-way audio readback failed: %s", self._host, exc
+            )
+            return
+        parsed = _caps.parse_two_way_audio(root)
+        if parsed is None:
+            return
+        try:
+            raw = ET.tostring(root, encoding="unicode")
+        except Exception:  # noqa: BLE001 - raw is best-effort
+            raw = ""
+        self.audio_config = {"parsed": parsed, "_raw_xml": raw}
+        self.async_update_listeners()
+
+    def two_way_audio_channels(self) -> list[dict[str, Any]]:
+        """Parsed two-way audio channels, or [] when unavailable."""
+        parsed = self.audio_config.get("parsed")
+        return list(parsed) if isinstance(parsed, list) else []
+
+    def two_way_audio_raw(self) -> str:
+        """Captured two-way audio XML, or "" when unavailable."""
+        return self.audio_config.get("_raw_xml", "")
 
     # ---- v0.8: cross-entry duplicate detection ----
 

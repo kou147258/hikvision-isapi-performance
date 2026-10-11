@@ -138,6 +138,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator.async_add_listener(_maybe_probe_network_config)
 
+    # v0.9 batch 4: probe per-channel image config (two documents per
+    # channel: current values + allowed domains) and the two-way audio
+    # channels.
+    #
+    # Image config is gated on ``coordinator.channels`` like motion
+    # detection, because /Image/channels/{id} is addressed per channel and
+    # there is nothing to probe until the channel list lands. Two-way audio
+    # is gated on ``coordinator.data`` only: /System/TwoWayAudio/channels is
+    # device-global.
+    #
+    # Both probes are idempotent via latches inside the coordinator, so the
+    # listeners firing on every refresh is harmless.
+    def _maybe_probe_image_config() -> None:
+        if getattr(coordinator, "_hikvision_isapi_performance_image_probed", False):
+            return
+        if not coordinator.channels:
+            return
+        coordinator._hikvision_isapi_performance_image_probed = True  # type: ignore[attr-defined]
+        hass.async_create_task(
+            coordinator.async_probe_image_config(),
+            name="hikvision_isapi_performance.image_probe",
+        )
+
+    coordinator.async_add_listener(_maybe_probe_image_config)
+
+    def _maybe_probe_two_way_audio() -> None:
+        if getattr(coordinator, "_hikvision_isapi_performance_audio_probed", False):
+            return
+        if coordinator.data is None:
+            return
+        coordinator._hikvision_isapi_performance_audio_probed = True  # type: ignore[attr-defined]
+        hass.async_create_task(
+            coordinator.async_probe_two_way_audio(),
+            name="hikvision_isapi_performance.audio_probe",
+        )
+
+    coordinator.async_add_listener(_maybe_probe_two_way_audio)
+
     # Register the PTZ service if the device supports it. Capabilities
     # are populated by the first refresh — but we may not have them yet.
     # If we don't, defer to a one-shot listener that fires as soon as

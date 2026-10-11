@@ -144,6 +144,31 @@ ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS: Final = (
     "/ISAPI/Event/notification/httpHosts"
 )
 
+# v0.9 batch 4: writable image configuration + two-way audio.
+#
+# Image config is read and written as a WHOLE document, not per field. The
+# write probe measured why: eleven per-field sub-endpoints (/Brightness,
+# /Contrast, /Saturation, /Hue, /exposureParam, /BacklightCompensation,
+# /NoiseRemoval, /defog, /osd, /PrivacyMask, /DayNight) returned 403 on 8 of
+# the fleet's IPCs, while the whole-document endpoint accepted PUT on 9 of 11
+# devices. Going whole-document is also the only way to reach
+# brightness/contrast/saturation on those 8.
+#
+# The value DOMAIN of each writable field must be read at runtime from the
+# capabilities document — it differs per device (WhiteBalanceRed max=255 on
+# IPC vs max=100 on NVR; NVR R17.17 has no Shutter section at all). See
+# capabilities.parse_image_capabilities. Never hard-code a range.
+#
+# Coverage on the fleet: image config 11/12 (176.65 has no Image endpoint),
+# capabilities 11/12, two-way audio 12/12.
+ISAPI_IMAGE_CHANNELS: Final = "/ISAPI/Image/channels/{id}"
+ISAPI_IMAGE_CHANNELS_CAPABILITIES: Final = (
+    "/ISAPI/Image/channels/{id}/capabilities"
+)
+ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS: Final = (
+    "/ISAPI/System/TwoWayAudio/channels"
+)
+
 # ---- Device type strings returned by deviceInfo.deviceType ----
 # Used to route snapshot / recording endpoints to the right path
 # (IPC → /Streaming/channels/..., NVR → /ContentMgmt/InputProxy/...
