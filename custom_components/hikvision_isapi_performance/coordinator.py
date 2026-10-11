@@ -57,13 +57,18 @@ from .const import (
     DOMAIN,
     ISAPI_CONTENT_MGMT_SEARCH,
     ISAPI_CONTENT_MGMT_STORAGE,
+    ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS,
     ISAPI_INPUT_PROXY_CHANNELS,
     ISAPI_INPUT_PROXY_CHANNELS_STATUS,
+    ISAPI_SECURITY_RTSP,
     ISAPI_STREAMING_CHANNELS,
     ISAPI_STREAMING_CHANNELS_STATUS,
     ISAPI_SYSTEM_CAPABILITIES,
     ISAPI_SYSTEM_DEVICE_INFO,
+    ISAPI_SYSTEM_NETWORK_DDNS,
     ISAPI_SYSTEM_NETWORK_INTERFACES,
+    ISAPI_SYSTEM_NETWORK_QOS,
+    ISAPI_SYSTEM_NETWORK_SNMP,
     ISAPI_SYSTEM_STATUS,
     ISAPI_SYSTEM_STORAGE_HARDDISKS,
     ISAPI_SYSTEM_TIME,
@@ -1619,6 +1624,28 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         # user's detection gridMap instead of clobbering it.
         self.motion_detection: dict[str, dict[str, Any]] = {}
         self._motion_probe_done = False
+        # v0.9 batch 3: network / security CONFIG cache, keyed by a short
+        # name -> {"parsed": ..., "_raw_xml": ...}.
+        #
+        # Same reasoning as motion_detection above, and the cost here would
+        # be worse: six endpoints per device per poll. These describe
+        # configuration that changes rarely (on the fleet every DDNS entry
+        # is disabled, and QoS priorities have never varied within a
+        # session), so they are probed once after setup and re-read only
+        # after a PUT from the switch / number / select platforms.
+        #
+        # Keeping ``_raw_xml`` per key is what makes a non-destructive
+        # write possible: the builders in capabilities.py mutate the
+        # captured document rather than emitting a minimal one, which for
+        # SNMP means the user's trap receivers and community strings
+        # survive a toggle.
+        #
+        # A key is absent entirely when the endpoint did not answer (QoS on
+        # 3 of 12 devices, SNMP on 6 of 12, RTSP on 9 of 12), which is how
+        # entities get gated per device instead of rendering permanent
+        # unknowns.
+        self.network_config: dict[str, dict[str, Any]] = {}
+        self._network_probe_done = False
         # v0.8: cross-entry duplicate detection (see dedup.py). Channel
         # ids on THIS device whose hardware is also configured as its own
         # entry — probed on the fleet: 9 of NVR 176.64's 13 channels have
@@ -1866,6 +1893,141 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
             )
             return
         self.async_update_listeners()
+
+    # ---- v0.9 batch 3: network / security configuration probe ----
+
+    # short cache key -> (ISAPI path, parser attribute on capabilities)
+    _NETWORK_CONFIG_SOURCES: tuple[tuple[str, str, str], ...] = (
+        ("qos", ISAPI_SYSTEM_NETWORK_QOS, "parse_qos_dscp"),
+        ("ddns", ISAPI_SYSTEM_NETWORK_DDNS, "parse_ddns"),
+        ("snmp", ISAPI_SYSTEM_NETWORK_SNMP, "parse_snmp"),
+        ("rtsp", ISAPI_SECURITY_RTSP, "parse_rtsp_certificate"),
+        ("http_hosts", ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS, "parse_http_hosts"),
+    )
+
+    async def async_probe_network_config(self) -> None:
+        """Probe the network/security configuration endpoints once.
+
+        Called from ``__init__`` as a background task after the first
+        refresh, exactly like ``async_probe_motion_detection``. Not part of
+        ``_async_update_data``: six extra GETs per 30 s cycle per device
+        would be a real cost on a 12-device fleet for values that essentially
+        never change (every DDNS entry on the fleet is disabled).
+
+        Capability-gated by outcome. A key is stored only when the endpoint
+        answered AND its parser recognised the document, so a device that
+        403s on RTSP (9 of 12 do) simply has no ``rtsp`` key and gets no
+        RTSP entities — rather than entities stuck on "unknown" forever.
+
+        ``_raw_xml`` is retained per key so a later PUT can mutate the
+        captured document instead of emitting a minimal one. For SNMP that
+        is the difference between toggling a version and wiping the user's
+        trap receivers and community strings.
+        """
+        if self._network_probe_done:
+            return
+        self._network_probe_done = True
+
+        probed = 0
+        try:
+            async with self._make_client() as client:
+                for key, path, parser_name in self._NETWORK_CONFIG_SOURCES:
+                    if await self._probe_network_source(
+                        client, key, path, parser_name
+                    ):
+                        probed += 1
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.info(
+                "%s network-config probe aborted (%s)", self._host, exc
+            )
+
+        if probed:
+            # Wake platforms so the switch / number / select entities register.
+            self.async_update_listeners()
+            _LOGGER.info(
+                "%s network config probed: %d/%d endpoint(s) available",
+                self._host, probed, len(self._NETWORK_CONFIG_SOURCES),
+            )
+
+    async def _probe_network_source(
+        self, client: ISAPIClient, key: str, path: str, parser_name: str
+    ) -> bool:
+        """Fetch + cache one configuration endpoint. Silent on 4xx.
+
+        Returns True only when a usable value was cached.
+        """
+        try:
+            root = await client.get_xml(path)
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            # 403 on 9 of 12 devices for RTSP, 3 of 12 for QoS. Not a
+            # warning: most of the fleet legitimately lacks these.
+            _LOGGER.debug(
+                "%s network config %s unavailable: %s", self._host, key, exc
+            )
+            return False
+
+        parsed = getattr(_caps, parser_name)(root)
+        if parsed is None:
+            return False
+        # An empty list/dict means the endpoint answered but advertised
+        # nothing writable — still worth caching so entities can gate on
+        # presence rather than re-requesting.
+        try:
+            raw = ET.tostring(root, encoding="unicode")
+        except Exception:  # noqa: BLE001 - raw is best-effort
+            raw = ""
+        self.network_config[key] = {"parsed": parsed, "_raw_xml": raw}
+        return True
+
+    async def async_refresh_network_config(self, key: str | None = None) -> None:
+        """Re-read one (or all) configuration endpoint after a PUT.
+
+        The switch / number / select entities call this so their displayed
+        value reflects what the device actually accepted rather than the
+        optimistic guess. Re-reading also refreshes ``_raw_xml``, which is
+        the base document for the next write — skipping it would mean a
+        later PUT is built from a stale document and could revert a change
+        the user made in the camera's own web UI.
+
+        ``key=None`` re-probes every endpoint already cached.
+        """
+        sources = dict(
+            (k, (p, n)) for k, p, n in self._NETWORK_CONFIG_SOURCES
+        )
+        keys = [key] if key is not None else list(self.network_config)
+        if not keys:
+            return
+        try:
+            async with self._make_client() as client:
+                for k in keys:
+                    if k not in sources:
+                        continue
+                    path, parser_name = sources[k]
+                    await self._probe_network_source(client, k, path, parser_name)
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.debug(
+                "%s network-config readback failed: %s", self._host, exc
+            )
+            return
+        self.async_update_listeners()
+
+    def network_config_value(self, key: str) -> Any:
+        """Parsed value for a configuration key, or None when unavailable.
+
+        Convenience accessor for entity ``value_fn`` / ``is_on`` so platforms
+        do not each re-implement the missing-key dance.
+        """
+        entry = self.network_config.get(key)
+        if entry is None:
+            return None
+        return entry.get("parsed")
+
+    def network_config_raw(self, key: str) -> str:
+        """Captured XML for a configuration key, or "" when unavailable."""
+        entry = self.network_config.get(key)
+        if entry is None:
+            return ""
+        return entry.get("_raw_xml", "")
 
     # ---- v0.8: cross-entry duplicate detection ----
 

@@ -112,6 +112,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator.async_add_listener(_maybe_probe_motion_detection)
 
+    # v0.9 batch 3: probe the network/security configuration endpoints
+    # (QoS, DDNS, SNMP, RTSP, httpHosts) once, in the background.
+    #
+    # Deferred like motion detection above, but gated on ``coordinator.data``
+    # rather than ``channels``: these endpoints are device-global, so they do
+    # not need the channel list — only a completed first refresh that proves
+    # the device is reachable and authenticated. Probing eagerly here (before
+    # platforms are forwarded and before the first refresh) would fire against
+    # a device whose capabilities are not yet known and could 403 on a model
+    # that does implement the endpoint once fully initialised.
+    #
+    # The probe is idempotent (``_network_probe_done`` latch inside the
+    # coordinator), so the listener firing on every refresh is harmless.
+    def _maybe_probe_network_config() -> None:
+        if getattr(coordinator, "_hikvision_isapi_performance_network_probed", False):
+            return
+        if coordinator.data is None:
+            return
+        coordinator._hikvision_isapi_performance_network_probed = True  # type: ignore[attr-defined]
+        hass.async_create_task(
+            coordinator.async_probe_network_config(),
+            name="hikvision_isapi_performance.network_probe",
+        )
+
+    coordinator.async_add_listener(_maybe_probe_network_config)
+
     # Register the PTZ service if the device supports it. Capabilities
     # are populated by the first refresh — but we may not have them yet.
     # If we don't, defer to a one-shot listener that fires as soon as

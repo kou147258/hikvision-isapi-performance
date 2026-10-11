@@ -116,6 +116,34 @@ ISAPI_SYSTEM_VIDEO_INPUTS_CHANNELS_MOTION_DETECTION: Final = (
 # PTZ
 ISAPI_PTZ_CTRL_CHANNELS: Final = "/ISAPI/PTZCtrl/channels"
 
+# v0.9 batch 3: network / security configuration.
+#
+# All six describe configuration that changes rarely, so they are probed
+# once in a background task after the first refresh (the motion-detection
+# pattern) instead of adding six GETs to every 30 s cycle. Coverage below
+# is measured across the 12-device fleet, not taken from documentation:
+#
+#   QoS          9/12   DSCPList, three traffic classes
+#   ddns         7/12   DDNSList, one or two entries
+#   SNMP         6/12   v1c / v2c / advanced sections + listenPort
+#   RTSP         3/12   RTSPCertificate — a certificate, NOT a port
+#   httpHosts   12/12   one to three push destinations
+#
+# These endpoints carry credentials and the user's own network identity
+# (SNMP communities, DDNS account, push-host addresses). The parsers in
+# capabilities.py never return those fields, so no entity can display them.
+#
+# /System/network/upnp is deliberately absent: only 1 of 12 devices has a
+# capture (the fleet scan recorded 7 available), which is too little to
+# establish the variant matrix. Re-probe before implementing it.
+ISAPI_SYSTEM_NETWORK_QOS: Final = "/ISAPI/System/network/QoS"
+ISAPI_SYSTEM_NETWORK_DDNS: Final = "/ISAPI/System/network/ddns"
+ISAPI_SYSTEM_NETWORK_SNMP: Final = "/ISAPI/System/network/SNMP"
+ISAPI_SECURITY_RTSP: Final = "/ISAPI/Security/RTSP"
+ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS: Final = (
+    "/ISAPI/Event/notification/httpHosts"
+)
+
 # ---- Device type strings returned by deviceInfo.deviceType ----
 # Used to route snapshot / recording endpoints to the right path
 # (IPC → /Streaming/channels/..., NVR → /ContentMgmt/InputProxy/...
