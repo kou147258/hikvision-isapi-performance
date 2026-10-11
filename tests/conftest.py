@@ -273,6 +273,31 @@ _install_stub("homeassistant.components.number", {
     "NumberMode": types.SimpleNamespace(BOX="box", SLIDER="slider"),
 })
 
+
+# Components — select (v0.9 batch 4: image enum controls such as
+# WhiteBalanceStyle / WDR mode / Shutter speed).
+# Mirrors real HA's ``SelectEntity``: ``options`` and ``current_option`` are
+# properties derived from the ``_attr_*`` defaults, and HA validates that
+# ``current_option`` is either None or one of ``options``. The stub exposes
+# the same surface so tests can assert that invariant without a real HA
+# install.
+class _SelectEntityStub(_EntityRegistryDefaultStub):
+    @property
+    def options(self):
+        return getattr(self, "_attr_options", [])
+
+    @property
+    def current_option(self):
+        return getattr(self, "_attr_current_option", None)
+
+    async def async_select_option(self, option):
+        self._attr_current_option = option
+
+
+_install_stub("homeassistant.components.select", {
+    "SelectEntity": _SelectEntityStub,
+})
+
 # Helpers — entity (v0.8: entity_category for diagnostic/config split)
 _install_stub("homeassistant.helpers.entity", {
     "EntityCategory": types.SimpleNamespace(
