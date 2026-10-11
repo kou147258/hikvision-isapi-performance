@@ -93,6 +93,13 @@ __all__ = [
     "parse_rtsp_certificate",
     "parse_http_hosts",
     "parse_time_extras",
+    # v0.9 batch 4 — whole-document image config + two-way audio
+    "parse_image_channel",
+    "build_image_channel_body",
+    "parse_two_way_audio",
+    "build_two_way_audio_body",
+    "TWO_WAY_AUDIO_VOLUME_MIN",
+    "TWO_WAY_AUDIO_VOLUME_MAX",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -1288,3 +1295,249 @@ def parse_time_extras(root: ET.Element | None) -> dict[str, Any] | None:
         "carrier_interval": _as_int(_text(root, "carrierInterval")),
         "windows_zone": _text(root, "windowsZone"),
     }
+
+
+# ── 9. v0.9 batch 4: whole-document image config ──────────────────────
+#
+# Writable image controls go through the WHOLE ``/Image/channels/{id}``
+# document rather than the per-field sub-endpoints. Probed reason: the
+# sub-endpoints are widely refused — /Brightness, /Contrast, /Saturation,
+# /Hue, /exposureParam, /BacklightCompensation, /NoiseRemoval, /defog,
+# /osd, /PrivacyMask and /DayNight all returned 403 on 8 of the fleet's
+# IPCs, while only /Sharpness, /WhiteBalance and /IrCutFilter were broadly
+# writable. The whole-document endpoint accepted PUT on 9 of 11 devices.
+#
+# The document carries 30+ fields on an IPC (176.10 is 4405 bytes:
+# ImageFlip, IrcutFilter, Exposure, powerLineFrequency, PTZ,
+# FocusConfiguration, LensInitialization, DSS, ZoomLimit, Iris, CaptureMode,
+# ImageFreeze, proportionalpan, LaserLight, WDR, BLC, NoiseReduce,
+# WhiteBalance, Sharpness, Gain, Shutter, Color, Dehaze, HLC, EIS,
+# SupplementLight) but only 4 on NVR 176.64 (363 bytes: id, inputPort,
+# Color's three levels, enableImageLossDetection). So both parsing and
+# entity creation are gated per field — building all 30 controls for the
+# NVR would produce controls that can never read a value.
+#
+# Same-named tags are the hazard here: <mode> appears under WDR,
+# NoiseReduce, CaptureMode, LaserLight and SupplementLight; <enabled> under
+# a dozen blocks; <brightnessLevel> under both Color and LaserLight. Every
+# lookup is therefore by exact path, never by tag name.
+
+
+def _typed_value(raw: str | None) -> Any:
+    """Coerce a leaf's text to bool / int / str / None.
+
+    Order matters: bool before int (``True`` is an ``int`` subclass), and
+    int before str so ``50`` stays numeric for slider entities. Anything
+    non-numeric stays a string — ``Shutter/ShutterLevel`` is ``"1/25"``, a
+    legitimate enum-like value that must not be mangled into a number.
+
+    An empty tag yields None (field present, value unreported), which is
+    distinct from the key being absent.
+    """
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    flag = _as_bool(s)
+    if flag is not None:
+        return flag
+    num = _as_int(s)
+    if num is not None:
+        return num
+    return s
+
+
+def parse_image_channel(root: ET.Element | None) -> dict[str, Any] | None:
+    """Flatten ``<ImageChannel>`` into ``{"Block/Field": value}``.
+
+    Keys use the same slash paths as :func:`parse_image_field_domain` and
+    :func:`parse_image_capabilities`, so a caller can read one field's
+    domain (what the device allows) and its current value (what it is set
+    to) with the same key. That alignment is what makes batch 2's runtime
+    value domains usable by batch 4's writable controls.
+
+    Returns None when root is None or when the document is not an
+    ImageChannel (an error status body must not be mistaken for config).
+    An empty dict would mean a real ImageChannel with no leaves, which does
+    not occur on the fleet but is handled without special-casing.
+    """
+    if root is None:
+        return None
+    if _local_tag(root) != "ImageChannel":
+        return None
+
+    out: dict[str, Any] = {}
+
+    def walk(el: ET.Element, prefix: str) -> None:
+        for child in el:
+            path = f"{prefix}{_local_tag(child)}"
+            if len(child):
+                walk(child, path + "/")
+            else:
+                out[path] = _typed_value(child.text)
+
+    walk(root, "")
+    return out
+
+
+def _format_leaf(value: Any) -> str:
+    """Serialize a Python value back to ISAPI leaf text.
+
+    bool is checked before int because ``isinstance(True, int)`` is True —
+    the wrong order would write ``1``/``0`` where the device expects
+    ``true``/``false`` and the PUT would be rejected or misread.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def build_image_channel_body(
+    raw_xml: str, path: str, value: Any
+) -> str:
+    """Change ONE image field, leaving the other 30+ fields untouched.
+
+    This is the batch-4 write path, and the reason it mutates the captured
+    document instead of emitting a minimal one: a hand-built
+    ``<ImageChannel><Sharpness><SharpnessLevel>88</SharpnessLevel></Sharpness>
+    </ImageChannel>`` would reset the user's white balance, exposure, noise
+    reduction, supplemental light and every other setting to device
+    defaults. That damage is invisible in HA and effectively irreversible.
+
+    ``path`` is relative to ``<ImageChannel>``, e.g. ``"WDR/mode"``. It is
+    resolved one segment at a time with ``find``, so it can never land on a
+    same-named tag in a different block.
+
+    Raises ValueError when the document is unusable or when the device does
+    not report that path — creating a block the firmware never advertised
+    would invite a 400 and would silently add configuration the user did not
+    ask for.
+    """
+    root = _parsed_root(raw_xml)
+    if root is None:
+        raise ValueError("build_image_channel_body needs the captured image document")
+    if not path:
+        raise ValueError("build_image_channel_body needs a non-empty path")
+
+    node = root
+    for segment in path.split("/"):
+        node = node.find(segment)
+        if node is None:
+            raise ValueError(
+                f"device does not report image field {path!r}"
+            )
+    node.text = _format_leaf(value)
+    return ET.tostring(root, encoding="unicode")
+
+
+# ── 10. v0.9 batch 4: two-way audio ──────────────────────────────────
+
+# Volume is 0..100 on every fleet device — unlike DSCP (0..63) and unlike
+# the image value domains, which are device-specific and must be read at
+# runtime (batch 2). Probed: 176.10 has speakerVolume=50 and
+# microphoneVolume=100, so the two are independent and both need a control.
+TWO_WAY_AUDIO_VOLUME_MIN = 0
+TWO_WAY_AUDIO_VOLUME_MAX = 100
+
+
+def parse_two_way_audio(root: ET.Element | None) -> list[dict[str, Any]] | None:
+    """Parse ``/System/TwoWayAudio/channels`` (all 12 fleet devices answer).
+
+    Real shape::
+
+        <TwoWayAudioChannelList>
+          <TwoWayAudioChannel>
+            <id>1</id><enabled>false</enabled>
+            <audioCompressionType>G.711alaw</audioCompressionType>
+            <speakerVolume>50</speakerVolume>
+            <microphoneVolume>100</microphoneVolume>
+            <noisereduce>false</noisereduce>
+            <audioInputType>LineIn</audioInputType>
+          </TwoWayAudioChannel>
+        </TwoWayAudioChannelList>
+
+    Returns a list because the channel count is device-specific. Tri-state
+    throughout: an absent ``noisereduce`` yields None rather than False, so
+    a firmware that does not report it is not claimed to have noise
+    reduction off.
+    """
+    if root is None:
+        return None
+    if _local_tag(root) != "TwoWayAudioChannelList":
+        return None
+    out: list[dict[str, Any]] = []
+    for block in root.findall("TwoWayAudioChannel"):
+        out.append({
+            "id": _text(block, "id"),
+            "enabled": _as_bool(_text(block, "enabled")),
+            "speaker_volume": _as_int(_text(block, "speakerVolume")),
+            "microphone_volume": _as_int(_text(block, "microphoneVolume")),
+            "noise_reduce": _as_bool(_text(block, "noisereduce")),
+            "compression_type": _text(block, "audioCompressionType"),
+            "input_type": _text(block, "audioInputType"),
+        })
+    return out
+
+
+def build_two_way_audio_body(
+    raw_xml: str,
+    *,
+    channel_id: str,
+    enabled: bool | None = None,
+    speaker_volume: int | None = None,
+    microphone_volume: int | None = None,
+    noise_reduce: bool | None = None,
+) -> str:
+    """Change one channel's audio settings, preserving everything else.
+
+    Targets by ``channel_id`` so a multi-channel device is not disturbed
+    elsewhere, and mutates only the fields actually passed — writing the
+    speaker volume must not reset the microphone volume or the compression
+    type.
+
+    At least one field is required; passing none is a caller bug and
+    silently PUTting an unchanged document would hide it (same contract as
+    ``build_motion_detection_body``).
+    """
+    changes = {
+        "enabled": enabled,
+        "speakerVolume": speaker_volume,
+        "microphoneVolume": microphone_volume,
+        "noisereduce": noise_reduce,
+    }
+    if all(v is None for v in changes.values()):
+        raise ValueError(
+            "build_two_way_audio_body needs at least one field to change"
+        )
+    for name in ("speakerVolume", "microphoneVolume"):
+        vol = changes[name]
+        if vol is not None and not (
+            TWO_WAY_AUDIO_VOLUME_MIN <= vol <= TWO_WAY_AUDIO_VOLUME_MAX
+        ):
+            raise ValueError(
+                f"{name} {vol} outside "
+                f"{TWO_WAY_AUDIO_VOLUME_MIN}..{TWO_WAY_AUDIO_VOLUME_MAX}"
+            )
+
+    root = _parsed_root(raw_xml)
+    if root is None:
+        raise ValueError(
+            "build_two_way_audio_body needs the captured two-way-audio document"
+        )
+
+    for block in root.findall("TwoWayAudioChannel"):
+        if _text(block, "id") != channel_id:
+            continue
+        for tag, value in changes.items():
+            if value is None:
+                continue
+            node = block.find(tag)
+            if node is None:
+                # Flat document, so appending the field is safe here —
+                # unlike the nested image document, where inventing a block
+                # the firmware never advertised would be rejected.
+                node = ET.SubElement(block, tag)
+            node.text = _format_leaf(value)
+
+    return ET.tostring(root, encoding="unicode")
