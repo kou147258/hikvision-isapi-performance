@@ -28,13 +28,21 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import capabilities as _caps
+from . import image_entities as _ie
 from .const import (
     DOMAIN,
+    ISAPI_IMAGE_CHANNELS,
     ISAPI_SYSTEM_NETWORK_QOS,
+    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS,
     ISAPI_SYSTEM_VIDEO_INPUTS_CHANNELS_MOTION_DETECTION,
 )
 from .coordinator import HikvisionISAPICoordinator
-from .entity import HikvisionISAPIEntity, network_config_entries
+from .entity import (
+    HikvisionISAPIEntity,
+    network_config_entries,
+    two_way_audio_channels,
+    two_way_audio_raw,
+)
 from .isapi_client import ISAPIConnectionError, ISAPIClient, ISAPIError
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +87,24 @@ async def async_setup_entry(
         coordinator.async_add_listener(
             _make_qos_listener(coordinator, entry, async_add_entities)
         )
+
+    # v0.9 batch 4: image range sliders (up to 40 per device) and two-way
+    # audio volume sliders. Both read probe-once caches filled by deferred
+    # background tasks, so each needs its own listener — neither can share
+    # ``_number_added`` (latched by the motion entities) or the QoS flag.
+    if not getattr(
+        coordinator, "_hikvision_isapi_performance_image_number_added", False
+    ):
+        coordinator.async_add_listener(
+            _make_image_number_listener(coordinator, entry, async_add_entities)
+        )
+
+    # Audio volumes are incremental rather than one-shot: speaker and
+    # microphone volumes are gated per field, and a partial probe result
+    # should not permanently lock out the second one.
+    coordinator.async_add_listener(
+        _make_audio_number_listener(coordinator, entry, async_add_entities)
+    )
 
 
 def _make_number_listener(
@@ -420,5 +446,381 @@ class HikvisionISAPIQosPriorityNumber(HikvisionISAPIEntity, NumberEntity):
         refresh = getattr(coordinator, "async_refresh_network_config", None)
         if refresh is not None:
             await refresh("qos")
+        else:
+            await coordinator.async_request_refresh()
+
+
+# ── v0.9 batch 4: image range controls + two-way audio volumes ────────
+
+
+def _build_image_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[NumberEntity]:
+    """Build one slider per image field the device exposes as a *range*.
+
+    154 of the fleet's 340 writable image controls are ranges (brightness,
+    sharpness, white-balance gains, WDR level...). Dispatch goes through
+    ``image_entities.iter_image_controls`` so all three platforms agree on
+    which fields exist and which tier each belongs to.
+
+    Returns ``[]`` while the probe has not completed, which is the normal
+    state at setup time.
+    """
+    entities: list[NumberEntity] = []
+    for channel_id in _ie.iter_probed_channels(coordinator):
+        for cid, path, domain, core in _ie.iter_image_controls(
+            coordinator, channel_id, _ie.KIND_NUMBER
+        ):
+            entities.append(
+                HikvisionISAPIImageRangeNumber(
+                    coordinator, entry, cid, path, domain, core
+                )
+            )
+    return entities
+
+
+def _make_image_number_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """One-shot listener: register image sliders after the probe lands.
+
+    Must stay a plain sync function (the v0.7.3 dead-listener defect), and
+    latches only after registering something so a device with no range
+    fields keeps being re-evaluated.
+    """
+
+    def _on_update() -> None:
+        if getattr(
+            coordinator, "_hikvision_isapi_performance_image_number_added", False
+        ):
+            return
+        new_entities = _build_image_entities(coordinator, entry)
+        if not new_entities:
+            return
+        coordinator._hikvision_isapi_performance_image_number_added = True  # type: ignore[attr-defined]
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPIImageRangeNumber(HikvisionISAPIEntity, NumberEntity):
+    """One writable image field whose domain is a numeric range.
+
+    This entity WRITES device configuration, through the whole-document PUT:
+    ``build_image_channel_body`` mutates only the targeted leaf so the user's
+    other 30+ image settings survive. A minimal hand-built body would reset
+    white balance, exposure, noise reduction and supplemental light to
+    factory defaults — invisible in HA and effectively irreversible.
+
+    ``native_min_value`` / ``native_max_value`` are recomputed on every read
+    from the device's own capabilities document rather than fixed at
+    construction. Two reasons:
+
+      * the domain is device-specific — WhiteBalanceRed is 0..255 on an IPC
+        and 0..100 on NVR R17.17, so nothing may be hard-coded (batch 2);
+      * 176.18 contradicts itself, declaring ``min=0 max=15`` for GainLevel
+        while its config holds 60. ``effective_range`` widens the bounds to
+        include the current value; recomputing keeps that true even after a
+        refresh brings a new out-of-range reading, where stale bounds would
+        hand HA a ``native_value`` outside its own min/max.
+
+    No ``translation_key``: up to 40 of these exist per device, and in real HA
+    a shared key outranks ``_attr_name`` so every slider would render under one
+    identical label (the v0.8 per-channel shadowing defect).
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_step = 1
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        channel_id: str,
+        path: str,
+        domain: dict[str, Any],
+        core: bool,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._channel_id = str(channel_id)
+        self._path = path
+        self._domain = domain
+        self._attr_unique_id = _ie.control_unique_id(
+            entry.entry_id, self._channel_id, path
+        )
+        self._attr_name = _ie.control_label(coordinator, self._channel_id, path)
+        icon = _ie.control_icon(path)
+        if icon:
+            self._attr_icon = icon
+        # Long-tail fields (supported by <6 devices) are registered but stay
+        # off the device page until the user enables them.
+        self._attr_entity_registry_enabled_default = core
+
+    @property
+    def _bounds(self) -> tuple[int, int]:
+        rng = _caps.effective_range(self._domain, current=self.native_value)
+        if rng is None:
+            rng = _caps.effective_range(self._domain)
+        return rng if rng is not None else (0, 100)
+
+    @property
+    def native_min_value(self) -> float:
+        return self._bounds[0]
+
+    @property
+    def native_max_value(self) -> float:
+        return self._bounds[1]
+
+    @property
+    def native_value(self) -> int | None:
+        value = self.coordinator.image_field_value(self._channel_id, self._path)
+        return None if value is None else int(value)
+
+    async def async_set_native_value(self, value: float) -> None:
+        """PUT the new value for this one field."""
+        target = int(value)
+        lo, hi = self._bounds
+        if not (lo <= target <= hi):
+            # HA normally clamps to the slider bounds, but a service call or a
+            # restored state can bypass the UI. Refuse rather than write
+            # something the device will reject or silently truncate.
+            _LOGGER.warning(
+                "Refusing to write image %s=%s: outside %s..%s",
+                self._path, target, lo, hi,
+            )
+            return
+
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_image_channel_body(
+                coordinator.image_config_raw(self._channel_id),
+                self._path,
+                target,
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write image field %s: %s", self._path, exc
+            )
+            return
+
+        path = ISAPI_IMAGE_CHANNELS.format(id=self._channel_id)
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(path, body)
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set image %s=%s on channel %s: %s",
+                self._path, target, self._channel_id, exc,
+            )
+            return
+
+        entry_cache = coordinator.image_channel_entry(self._channel_id)
+        if entry_cache:
+            entry_cache.setdefault("values", {})[self._path] = target
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_image_config", None)
+        if refresh is not None:
+            await refresh(self._channel_id)
+        else:
+            await coordinator.async_request_refresh()
+
+
+# ── two-way audio volumes ─────────────────────────────────────────────
+
+# field -> (wire tag, Chinese label, builder kwarg)
+_AUDIO_VOLUME_FIELDS = (
+    ("speaker_volume", "speakerVolume", "喇叭音量", "speaker_volume"),
+    ("microphone_volume", "microphoneVolume", "麦克风音量", "microphone_volume"),
+)
+
+
+def audio_channel_prefix(coordinator: HikvisionISAPICoordinator, index: int,
+                         total: int, channel_id: str) -> str:
+    """Label prefix for one two-way audio channel.
+
+    Channel count varies by device (1 on the 9 IPCs, 2 on 176.64/65, 3 on
+    R17.17), so the id is included only when there is more than one — a
+    single-channel camera gets "对讲" while a three-channel recorder gets
+    "对讲通道 1/2/3". Without that, a multi-channel device would show three
+    identically-named switches.
+    """
+    return "对讲" if total <= 1 else f"对讲通道 {channel_id or index}"
+
+
+def _build_audio_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[NumberEntity]:
+    """Build speaker / microphone volume sliders where the device reports them.
+
+    Gated per field, not per device. Measured across the fleet:
+
+      * 9 IPCs report ``speakerVolume``; only 4 of those (176.10/12/16/17)
+        also report ``microphoneVolume``
+      * the 3 recorders (176.64/65, R17.17) report neither
+
+    So gating on "this device has audio" would give the recorders sliders that
+    can never read a value, and gating on speakerVolume alone would give 5 IPCs
+    an unreadable microphone slider. Each field is checked on each channel.
+    """
+    channels = two_way_audio_channels(coordinator)
+    if not channels:
+        return []
+    total = len(channels)
+    entities: list[NumberEntity] = []
+    for index, ch in enumerate(channels, start=1):
+        channel_id = str(ch.get("id") or index)
+        prefix = audio_channel_prefix(coordinator, index, total, channel_id)
+        for field, _tag, label, kwarg in _AUDIO_VOLUME_FIELDS:
+            if ch.get(field) is None:
+                continue
+            entities.append(
+                HikvisionISAPIAudioVolumeNumber(
+                    coordinator, entry, channel_id, field, label, kwarg,
+                    f"{prefix} {label}",
+                )
+            )
+    return entities
+
+
+def _make_audio_number_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """One-shot listener: register audio volume sliders after the probe.
+
+    Incremental by field key rather than a single latch, because speaker and
+    microphone volumes can land on different refreshes if the device answers
+    partially — a global latch set by the first would lock out the second.
+    """
+    already: set[str] = set()
+
+    def _on_update() -> None:
+        candidates = _build_audio_entities(coordinator, entry)
+        new_entities = [e for e in candidates if e.unique_id not in already]
+        if not new_entities:
+            return
+        already.update(e.unique_id for e in new_entities)
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPIAudioVolumeNumber(HikvisionISAPIEntity, NumberEntity):
+    """Speaker or microphone volume for one two-way audio channel.
+
+    Volume is 0..100 on every fleet device — a constant, unlike the image
+    ranges which are device-specific and read from capabilities.
+
+    Writes go through ``build_two_way_audio_body`` with the channel id, so on
+    a multi-channel recorder only the targeted channel changes, and setting the
+    speaker volume cannot reset the microphone volume or the compression type.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_min_value = _caps.TWO_WAY_AUDIO_VOLUME_MIN
+    _attr_native_max_value = _caps.TWO_WAY_AUDIO_VOLUME_MAX
+    _attr_native_step = 1
+    _attr_icon = "mdi:volume-high"
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        channel_id: str,
+        field: str,
+        label: str,
+        kwarg: str,
+        name: str,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._channel_id = str(channel_id)
+        self._field = field
+        self._kwarg = kwarg
+        self._attr_unique_id = f"{entry.entry_id}_audio_{channel_id}_{field}"
+        self._attr_name = name
+
+    @property
+    def _channel(self) -> dict[str, Any] | None:
+        for ch in two_way_audio_channels(self.coordinator):
+            if str(ch.get("id")) == self._channel_id:
+                return ch
+        return None
+
+    @property
+    def native_value(self) -> int | None:
+        ch = self._channel
+        if ch is None:
+            return None
+        value = ch.get(self._field)
+        return None if value is None else int(value)
+
+    async def async_set_native_value(self, value: float) -> None:
+        target = int(value)
+        if not (
+            _caps.TWO_WAY_AUDIO_VOLUME_MIN
+            <= target
+            <= _caps.TWO_WAY_AUDIO_VOLUME_MAX
+        ):
+            _LOGGER.warning(
+                "Refusing to write audio %s=%s: outside %s..%s",
+                self._field, target,
+                _caps.TWO_WAY_AUDIO_VOLUME_MIN,
+                _caps.TWO_WAY_AUDIO_VOLUME_MAX,
+            )
+            return
+
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_two_way_audio_body(
+                two_way_audio_raw(coordinator),
+                channel_id=self._channel_id,
+                **{self._kwarg: target},
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write audio %s: %s", self._field, exc
+            )
+            return
+
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(
+                    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS, body
+                )
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set audio %s=%s on channel %s: %s",
+                self._field, target, self._channel_id, exc,
+            )
+            return
+
+        ch = self._channel
+        if ch is not None:
+            ch[self._field] = target
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_two_way_audio", None)
+        if refresh is not None:
+            await refresh()
         else:
             await coordinator.async_request_refresh()

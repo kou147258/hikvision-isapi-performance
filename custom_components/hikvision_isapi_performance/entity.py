@@ -143,6 +143,38 @@ def network_config_scalar(
     return dict(value)
 
 
+def two_way_audio_channels(coordinator: HikvisionISAPICoordinator) -> list[dict[str, Any]]:
+    """v0.9 batch 4: parsed two-way audio channels, defensively.
+
+    Same contract as the network-config helpers above: the coordinator
+    method may not exist yet (an older coordinator under test, or a platform
+    listener firing before the probe wired everything up), and a listener that
+    raises would take down every other entity's registration for that device.
+    Returning [] means "no audio channels known", which builders already treat
+    as "build nothing".
+    """
+    getter = getattr(coordinator, "two_way_audio_channels", None)
+    if getter is None:
+        return []
+    value = getter()
+    return list(value) if isinstance(value, list) else []
+
+
+def two_way_audio_raw(coordinator: HikvisionISAPICoordinator) -> str:
+    """v0.9 batch 4: captured two-way audio XML, or "" when unavailable.
+
+    Defensive for the same reason as :func:`two_way_audio_channels`: the
+    write path builds its PUT body from this raw document, and a missing
+    accessor must yield an empty string (which ``build_two_way_audio_body``
+    rejects with ValueError, handled by the caller) rather than raising here.
+    """
+    getter = getattr(coordinator, "two_way_audio_raw", None)
+    if getter is None:
+        return ""
+    value = getter()
+    return value if isinstance(value, str) else ""
+
+
 def channel_entities_disabled_by_default(
     coordinator: HikvisionISAPICoordinator, channel_id: Any
 ) -> bool:

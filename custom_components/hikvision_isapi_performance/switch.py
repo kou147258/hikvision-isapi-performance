@@ -20,11 +20,14 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import capabilities as _caps
+from . import image_entities as _ie
 from .const import (
     DOMAIN,
+    ISAPI_IMAGE_CHANNELS,
     ISAPI_INPUT_PROXY_CHANNELS,
     ISAPI_SYSTEM_NETWORK_DDNS,
     ISAPI_SYSTEM_NETWORK_SNMP,
+    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS,
     ISAPI_SYSTEM_VIDEO_INPUTS_CHANNELS_MOTION_DETECTION,
 )
 from .coordinator import HikvisionISAPICoordinator
@@ -33,6 +36,8 @@ from .entity import (
     channel_entities_disabled_by_default,
     network_config_entries,
     network_config_scalar,
+    two_way_audio_channels,
+    two_way_audio_raw,
 )
 from .isapi_client import (
     ISAPIConnectionError,
@@ -112,6 +117,23 @@ async def async_setup_entry(
         coordinator.async_add_listener(
             _make_network_switch_listener(coordinator, entry, async_add_entities)
         )
+
+    # v0.9 batch 4: image bool switches (backlight compensation, highlight
+    # suppression, image flip, EIS, PTZ enable, ...) and two-way audio enable
+    # switches. Both read probe-once caches filled by deferred background
+    # tasks, so each gets its own listener and neither can share the flags
+    # above — ``_switch_added`` latches on the first refresh with channels,
+    # long before either probe completes.
+    if not getattr(
+        coordinator, "_hikvision_isapi_performance_image_switch_added", False
+    ):
+        coordinator.async_add_listener(
+            _make_image_switch_listener(coordinator, entry, async_add_entities)
+        )
+
+    coordinator.async_add_listener(
+        _make_audio_switch_listener(coordinator, entry, async_add_entities)
+    )
 
 
 def _make_motion_switch_listener(
@@ -668,5 +690,311 @@ class HikvisionISAPISnmpSwitch(HikvisionISAPIEntity, SwitchEntity):
         refresh = getattr(coordinator, "async_refresh_network_config", None)
         if refresh is not None:
             await refresh("snmp")
+        else:
+            await coordinator.async_request_refresh()
+
+
+# ── v0.9 batch 4: image bool switches ─────────────────────────────────
+
+
+def _build_image_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[SwitchEntity]:
+    """Build one switch per image field the device exposes as a *bool*.
+
+    48 of the fleet's 340 writable image controls are bools: BLC/enabled,
+    HLC/enabled, ImageFlip/enabled, EIS/enabled, PTZ/enabled, DSS/enabled,
+    corridor/enabled and so on. Dispatch goes through
+    ``image_entities.iter_image_controls`` so this platform, the number
+    platform and the select platform all agree on which fields exist.
+
+    A field whose kind is enum on a particular device is NOT built here —
+    176.18 advertises ``BLC/enabled`` as ``ture|false`` rather than a bool,
+    so on that device it becomes a select. Dispatching on the runtime kind is
+    what makes that work without a per-model table.
+    """
+    entities: list[SwitchEntity] = []
+    for channel_id in _ie.iter_probed_channels(coordinator):
+        for cid, path, domain, core in _ie.iter_image_controls(
+            coordinator, channel_id, _ie.KIND_SWITCH
+        ):
+            entities.append(
+                HikvisionISAPIImageBoolSwitch(
+                    coordinator, entry, cid, path, domain, core
+                )
+            )
+    return entities
+
+
+def _make_image_switch_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """One-shot listener: register image bool switches after the probe.
+
+    Plain sync function (v0.7.3 dead-listener defect); latches only after
+    registering something.
+    """
+
+    def _on_update() -> None:
+        if getattr(
+            coordinator, "_hikvision_isapi_performance_image_switch_added", False
+        ):
+            return
+        new_entities = _build_image_entities(coordinator, entry)
+        if not new_entities:
+            return
+        coordinator._hikvision_isapi_performance_image_switch_added = True  # type: ignore[attr-defined]
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPIImageBoolSwitch(HikvisionISAPIEntity, SwitchEntity):
+    """One writable image field whose domain is a boolean.
+
+    Writes through the whole-document PUT so the other 30+ image settings
+    survive; a minimal hand-built body would reset white balance, exposure and
+    noise reduction to factory defaults.
+
+    Tri-state: ``is_on`` is None when the device has not reported the field,
+    rather than False. Claiming "off" for a field the firmware never mentioned
+    is the defect v0.8 removed from the online/recording sensors.
+
+    No ``translation_key`` — up to 40 image controls per device would all
+    render under one identical label.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:image-outline"
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        channel_id: str,
+        path: str,
+        domain: dict[str, Any],
+        core: bool,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._channel_id = str(channel_id)
+        self._path = path
+        self._domain = domain
+        self._attr_unique_id = _ie.control_unique_id(
+            entry.entry_id, self._channel_id, path
+        )
+        self._attr_name = _ie.control_label(coordinator, self._channel_id, path)
+        icon = _ie.control_icon(path)
+        if icon:
+            self._attr_icon = icon
+        self._attr_entity_registry_enabled_default = core
+
+    @property
+    def is_on(self) -> bool | None:
+        value = self.coordinator.image_field_value(self._channel_id, self._path)
+        if value is None:
+            return None
+        return bool(value)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_enabled(False)
+
+    async def _set_enabled(self, on: bool) -> None:
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_image_channel_body(
+                coordinator.image_config_raw(self._channel_id),
+                self._path,
+                on,
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write image field %s: %s", self._path, exc
+            )
+            return
+
+        path = ISAPI_IMAGE_CHANNELS.format(id=self._channel_id)
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(path, body)
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set image %s=%s on channel %s: %s",
+                self._path, on, self._channel_id, exc,
+            )
+            return
+
+        entry_cache = coordinator.image_channel_entry(self._channel_id)
+        if entry_cache:
+            entry_cache.setdefault("values", {})[self._path] = on
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_image_config", None)
+        if refresh is not None:
+            await refresh(self._channel_id)
+        else:
+            await coordinator.async_request_refresh()
+
+
+# ── v0.9 batch 4: two-way audio enable switches ───────────────────────
+
+
+def _build_audio_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[SwitchEntity]:
+    """Build one enable switch per two-way audio channel.
+
+    All 12 devices answer this endpoint, but the channel count differs: 1 on
+    the 9 IPCs, 2 on 176.64/65, 3 on R17.17. ``enabled`` is present on every
+    channel of every device, so unlike the volume sliders this needs no
+    per-field gating.
+    """
+    channels = two_way_audio_channels(coordinator)
+    if not channels:
+        return []
+    total = len(channels)
+    entities: list[SwitchEntity] = []
+    for index, ch in enumerate(channels, start=1):
+        channel_id = str(ch.get("id") or index)
+        if ch.get("enabled") is None:
+            # Device reported the channel but not its state — a switch that
+            # can never read would be worse than no switch.
+            continue
+        from .number import audio_channel_prefix
+
+        prefix = audio_channel_prefix(
+            coordinator, index, total, channel_id
+        )
+        entities.append(
+            HikvisionISAPIAudioSwitch(
+                coordinator, entry, channel_id, f"{prefix} 开关"
+            )
+        )
+    return entities
+
+
+def _make_audio_switch_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """Incremental listener: register audio switches as channels are probed.
+
+    Incremental by unique_id rather than a single latch, so a multi-channel
+    recorder whose channels land across refreshes still gets every switch.
+    """
+    already: set[str] = set()
+
+    def _on_update() -> None:
+        candidates = _build_audio_entities(coordinator, entry)
+        new_entities = [e for e in candidates if e.unique_id not in already]
+        if not new_entities:
+            return
+        already.update(e.unique_id for e in new_entities)
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPIAudioSwitch(HikvisionISAPIEntity, SwitchEntity):
+    """Enable two-way audio (talk-back) on one channel.
+
+    Writes via ``build_two_way_audio_body`` targeted at the channel id, so on
+    a 3-channel recorder only that channel changes and the volumes /
+    compression type survive the round trip.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:bullhorn-variant"
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        channel_id: str,
+        name: str,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._channel_id = str(channel_id)
+        self._switch_key = f"audio:{channel_id}"
+        self._attr_unique_id = f"{entry.entry_id}_audio_{channel_id}_enabled"
+        self._attr_name = name
+
+    @property
+    def _channel(self) -> dict[str, Any] | None:
+        for ch in two_way_audio_channels(self.coordinator):
+            if str(ch.get("id")) == self._channel_id:
+                return ch
+        return None
+
+    @property
+    def is_on(self) -> bool | None:
+        ch = self._channel
+        if ch is None:
+            return None
+        enabled = ch.get("enabled")
+        return None if enabled is None else bool(enabled)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_enabled(False)
+
+    async def _set_enabled(self, on: bool) -> None:
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_two_way_audio_body(
+                two_way_audio_raw(coordinator),
+                channel_id=self._channel_id,
+                enabled=on,
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write two-way audio channel %s: %s",
+                self._channel_id, exc,
+            )
+            return
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(
+                    ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS, body
+                )
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set two-way audio channel %s enabled=%s: %s",
+                self._channel_id, on, exc,
+            )
+            return
+
+        ch = self._channel
+        if ch is not None:
+            ch["enabled"] = on
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_two_way_audio", None)
+        if refresh is not None:
+            await refresh()
         else:
             await coordinator.async_request_refresh()

@@ -48,6 +48,10 @@ _install_stub("homeassistant.const", {
         BUTTON="button",
         # v0.8: motion-detection sensitivity number entities.
         NUMBER="number",
+        # v0.9 batch 4: image enum controls (WDR mode, white-balance style,
+        # shutter speed). Without this member the integration's PLATFORMS list
+        # raises AttributeError at import time, so no test could even collect.
+        SELECT="select",
     ),
     "UnitOfTime": types.SimpleNamespace(SECONDS="s", HOURS="h"),
     "UnitOfInformation": types.SimpleNamespace(MEGABYTES="MB", GIGABYTES="GB"),
