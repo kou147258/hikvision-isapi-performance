@@ -100,6 +100,10 @@ __all__ = [
     "build_two_way_audio_body",
     "TWO_WAY_AUDIO_VOLUME_MIN",
     "TWO_WAY_AUDIO_VOLUME_MAX",
+    # v0.9 batch 4 — enum token matching + range reconciliation
+    "normalize_token",
+    "match_option_token",
+    "effective_range",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -1541,3 +1545,106 @@ def build_two_way_audio_body(
             node.text = _format_leaf(value)
 
     return ET.tostring(root, encoding="unicode")
+
+
+# ── 11. v0.9 batch 4: enum token matching + range reconciliation ──────
+#
+# A select entity must report a ``current_option`` that is one of its
+# ``options``, or HA renders it empty. Two measured facts make the naive
+# comparison fail on this fleet:
+#
+#   1. Type mismatch. ``parse_image_channel`` coerces leaves via
+#      ``_typed_value`` (50 becomes int 50), while the capabilities document
+#      lists options as strings (["1","2",...,"6"]). Across the 11 devices
+#      that produces 18 fields whose current value "is not in its domain" —
+#      every one of them purely an int-vs-str artifact. Normalising both sides
+#      resolves all 18 with zero residue.
+#
+#   2. A genuine spelling conflict. 176.18 declares ``BLC/enabled`` as an
+#      ENUM with options ["ture","false"] (its firmware misspells "true"),
+#      while the config document's ``<enabled>false</enabled>`` is coerced to
+#      the boolean False. ``False in ["ture","false"]`` is always False, so
+#      without normalisation that select could never show a current value.
+
+
+def normalize_token(value: Any) -> str:
+    """Normalise one value to the string form the device uses on the wire.
+
+    Bool must be tested before int — ``isinstance(True, int)`` is True, and
+    the wrong order yields "1"/"0" where the device expects "true"/"false".
+    The same ordering hazard ``_format_leaf`` documents.
+
+    Case is deliberately NOT folded: the fleet really does contain both
+    ``close`` (WDR/mode) and ``CLOSE`` (BLC/BLCMode) as distinct tokens.
+    Lowercasing would make a write-back send a value the device does not
+    accept.
+
+    Numbers drop trailing zeros so 160, "160" and 160.0 all compare equal.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        # 160.0 -> "160"; keep real decimals intact
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    return str(value).strip()
+
+
+def match_option_token(
+    current: Any, options: list[str]
+) -> str | None:
+    """Return the option token that matches ``current``, or None.
+
+    Returns the ORIGINAL token from ``options`` rather than the normalised
+    form, because that original is what must be written back — on 176.18 it
+    is "ture", and sending "true" would be rejected.
+
+    None means "no option matches", which a caller must treat as
+    ``current_option=None`` (HA renders it empty) rather than picking a
+    default. Silently defaulting to the first option would display a setting
+    the device does not have.
+    """
+    target = normalize_token(current)
+    if not target or not options:
+        return None
+    for option in options:
+        if normalize_token(option) == target:
+            return option
+    return None
+
+
+def effective_range(
+    domain: dict[str, Any], current: Any = None
+) -> tuple[int, int] | None:
+    """Reconcile a range domain's declared bounds with its actual value.
+
+    Returns ``(min, max)`` widened to include ``current``, or None when the
+    domain is not a range (bool / enum have no numeric bounds, so the caller
+    must not build a number entity).
+
+    Why widen instead of clamp: 176.18's capabilities declare
+    ``<GainLevel min="0" max="15">60</GainLevel>`` — the device contradicts
+    itself in one response, current 60 against a declared ceiling of 15
+    (``GainLimit`` does the same with 100). Building a 0..15 slider would
+    hand HA a ``native_value`` of 60 that lies outside ``native_min_value``/
+    ``native_max_value``, which HA treats as invalid: the control renders
+    oddly and a write may be rejected before it ever reaches the device.
+    Widening keeps the state truthful and still lets the user move the value.
+
+    ``current=None`` falls back to the domain's own ``current`` field, and a
+    value already inside the bounds leaves the range untouched — widening must
+    not silently enlarge every slider on the fleet.
+    """
+    if not isinstance(domain, dict) or domain.get("kind") != "range":
+        return None
+    lo = domain.get("min")
+    hi = domain.get("max")
+    if lo is None or hi is None:
+        return None
+    value = domain.get("current") if current is None else current
+    if value is None:
+        return (lo, hi)
+    return (min(lo, value), max(hi, value))
