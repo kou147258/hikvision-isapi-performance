@@ -1,8 +1,8 @@
 """v0.9 批次4：图像控件的分派层（kind → 平台）与实体构建。
 
 设计依据（真机实测，analyze_v09_image_entity_count.py / verify_v09_select_safety.py）：
-  * 11 台设备共 340 个可写域：bool 48 → switch，enum 138 → select，range 154 → number
-  * 分层：257 个 core（≥6 台支持，默认启用）、83 个 extra（默认禁用但已注册）
+  * 11 台设备共 296 个可写域：bool 48 → switch，enum 116 → select，range 132 → number
+  * 分层：221 个 core（≥6 台支持，默认启用）、75 个 extra（默认禁用但已注册）
   * 单台最多 40 个（176.18），最少 11 个（NVR 176.64）
   * BLC/enabled 的 kind 跨设备不一致（9 台 bool、1 台 enum）→ 必须运行时按
     domain.kind 分派，不能用静态表决定平台
@@ -156,8 +156,15 @@ def _entry():
 # ── 1. 分派器：kind → 平台 ────────────────────────────────────────
 
 
-def test_dispatch_splits_340_controls_by_kind():
-    """11 台合计 340 个可写域：bool 48 / enum 138 / range 154。"""
+def test_dispatch_splits_296_controls_by_kind():
+    """11 台合计 296 个可写域：bool 48 / enum 116 / range 132。
+
+    340 是加门控前的旧计数。image_entities.iter_image_controls 的门控要求
+    域路径必须实际存在于该通道的 config 文档中，剔除了 44 个
+    capabilities 声称可写、但 config 里根本没有该路径的控件——建出来
+    就是永久 unknown，正是本次扩展要消除的症状。296 = 340 - 44，
+    bool 类不受影响（48 不变）。数字经独立遍历原始 XML 交叉核对。
+    """
     hosts = sorted({f.name.split("__")[0] for f in FIX.glob("*__I_imgcaps__*.xml")})
     counts = {"bool": 0, "enum": 0, "range": 0}
     for h in hosts:
@@ -165,25 +172,30 @@ def test_dispatch_splits_340_controls_by_kind():
         c = _Coord(image_config={"1": pair})
         for kind in counts:
             counts[kind] += len(list(ie.iter_image_controls(c, "1", kind)))
-    assert counts == {"bool": 48, "enum": 138, "range": 154}
-    assert sum(counts.values()) == 340
+    assert counts == {"bool": 48, "enum": 116, "range": 132}
+    assert sum(counts.values()) == 296
 
 
 def test_dispatch_single_device_counts():
-    """单台：176.18 最多（40），NVR 176.64 最少（11）。"""
+    """单台：176.18 最多（36），NVR 176.64 最少（4）。
+
+    旧值 40/11 是加门控前的计数。176.64 是门控价值的直接证据：它的
+    capabilities 声称 11 个可写域，但挂载通道的 config 只带 Color 块
+    （4 个路径），其余 7 个建出来必然永久 unknown。
+    """
     c = _Coord(image_config={"1": _parsed_pair(WIDEST)})
     total = sum(
         len(list(ie.iter_image_controls(c, "1", k)))
         for k in ("bool", "enum", "range")
     )
-    assert total == 40
+    assert total == 36
 
     c2 = _Coord(image_config={"1": _parsed_pair(NVR)})
     total2 = sum(
         len(list(ie.iter_image_controls(c2, "1", k)))
         for k in ("bool", "enum", "range")
     )
-    assert total2 == 11
+    assert total2 == 4
 
 
 def test_dispatch_blc_kind_differs_by_device():
@@ -223,7 +235,11 @@ def test_dispatch_core_flag_matches_spec_tier():
 
 
 def test_dispatch_tier_counts_match_fleet():
-    """257 core / 83 extra（实测分层数）。"""
+    """221 core / 75 extra（实测分层数，合计 296）。
+
+    旧值 257/83 是加门控前的计数。门控剔除的 44 个控件按 core/extra 分摊后，
+    core 减 36、extra 减 8。数字经独立遍历原始 XML 交叉核对。
+    """
     hosts = sorted({f.name.split("__")[0] for f in FIX.glob("*__I_imgcaps__*.xml")})
     core = extra = 0
     for h in hosts:
@@ -234,8 +250,8 @@ def test_dispatch_tier_counts_match_fleet():
                     core += 1
                 else:
                     extra += 1
-    assert core == 257, f"core 数变化: {core}"
-    assert extra == 83, f"extra 数变化: {extra}"
+    assert core == 221, f"core 数变化: {core}"
+    assert extra == 75, f"extra 数变化: {extra}"
 
 
 def test_dispatch_no_probe_yields_nothing():

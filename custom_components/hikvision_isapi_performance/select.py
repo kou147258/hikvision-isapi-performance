@@ -1,7 +1,7 @@
 """Select platform for Hikvision ISAPI (v0.9 batch 4).
 
 One ``select`` entity per image field the device exposes as an ENUMERATION —
-138 of the fleet's 340 writable image controls. These are the settings whose
+116 of the fleet's 296 writable image controls. These are the settings whose
 value is a choice among device-advertised tokens: WDR mode (close/open/auto),
 white-balance style (13 real tokens across the fleet), shutter speed (21
 speeds from 1/3 to 1/30000), noise-reduction mode, image-flip style,

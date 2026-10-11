@@ -703,7 +703,7 @@ def _build_image_entities(
 ) -> list[SwitchEntity]:
     """Build one switch per image field the device exposes as a *bool*.
 
-    48 of the fleet's 340 writable image controls are bools: BLC/enabled,
+    48 of the fleet's 296 writable image controls are bools: BLC/enabled,
     HLC/enabled, ImageFlip/enabled, EIS/enabled, PTZ/enabled, DSS/enabled,
     corridor/enabled and so on. Dispatch goes through
     ``image_entities.iter_image_controls`` so this platform, the number

@@ -459,7 +459,7 @@ def _build_image_entities(
 ) -> list[NumberEntity]:
     """Build one slider per image field the device exposes as a *range*.
 
-    154 of the fleet's 340 writable image controls are ranges (brightness,
+    132 of the fleet's 296 writable image controls are ranges (brightness,
     sharpness, white-balance gains, WDR level...). Dispatch goes through
     ``image_entities.iter_image_controls`` so all three platforms agree on
     which fields exist and which tier each belongs to.

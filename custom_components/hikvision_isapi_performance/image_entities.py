@@ -4,8 +4,8 @@
 what kind of control a field wants:
 
     bool   -> switch      (48 controls across the fleet)
-    enum   -> select      (138)
-    range  -> number      (154)
+    enum   -> select      (116)
+    range  -> number      (132)
 
 Three platform modules each need to walk the same nested structure —
 probed channels x discovered domains — and each needs the same tier decision.
@@ -25,11 +25,15 @@ select on the tenth, which is what the hardware actually offers.
 
 TIERS
 -----
-257 of the 340 controls are supported by >= 6 devices and are enabled by
-default; the other 83 are registered but disabled
+221 of the 296 controls are supported by >= 6 devices and are enabled by
+default; the other 75 are registered but disabled
 (``entity_registry_enabled_default=False``) so they do not crowd HA's device
 page. The user asked for everything the device exposes to be added, and it is
 — both tiers are created. See image_fields.py for the measured support counts.
+
+Both totals are counted AFTER the config-document gate described in
+``iter_image_controls``. Counting capabilities alone gives 340; the 44 extra
+have no path in their channel's config and would read as permanent "unknown".
 
 A channel is yielded only when the probe stored a complete pair of documents
 (config + capabilities). Half a pair is never cached by the coordinator, so
@@ -65,6 +69,33 @@ def iter_image_controls(
     means the device lacks that feature — building a control for it would
     produce an entity that can never read or write.
 
+    A domain is ALSO skipped when the config document does not carry that
+    path at all. This is the gate that was missing in the first cut, and it
+    is why a real-device re-verification matters: capabilities is a
+    *model-level* statement ("this firmware supports WDR"), while the config
+    document is what *this channel* actually exposes. On NVR 176.64 the two
+    diverge hard — capabilities advertises 11 writable domains but the mounted
+    channel's config carries only Color (4 of the 11 paths). Building from
+    capabilities alone produced 7 controls that could never read a value:
+    permanent "unknown", exactly the complaint this whole effort set out to
+    fix. Across the fleet the same gap affects 44 of 340 controls.
+
+    The gate is deliberately ``path in values``, never ``values[path] is not
+    None``. ``parse_image_channel`` maps empty element text to ``None``, so a
+    config document that carries ``<SomeField></SomeField>`` yields
+    ``path in values == True`` with a ``None`` value — the device exposes the
+    field and has simply nothing selected yet, so the control must still be
+    built and stay writable. No such case exists on the current fleet (0 of
+    296 kept controls), but writing the gate as ``is not None`` would silently
+    drop those devices the moment one appears.
+
+    Careful reading the other way round: R17.17's ``ImageFlip/ImageFlipStyle``
+    is NOT such a case. Its empty ``<ImageFlipStyle opt="...">`` block lives in
+    the *capabilities* document only; the channel's config document has no
+    ``ImageFlipStyle`` child at all, so the path is correctly excluded here
+    rather than kept. Batch 2's test for that field reads its ``current`` value
+    from capabilities, which is why the two documents are easy to conflate.
+
     Yields nothing while ``image_config`` is empty, which is the normal state
     when platforms are first set up: the probe is a deferred background task,
     so the platform listeners do the registering.
@@ -80,8 +111,14 @@ def iter_image_controls(
         return
 
     domains = entry.get("domains") or {}
+    values = entry.get("values") or {}
     for path, domain in domains.items():
         if not isinstance(domain, dict) or domain.get("kind") != kind:
+            continue
+        # Gate on the config document actually carrying this path. A domain
+        # the model advertises but this channel's config omits can never read
+        # a value — see the docstring for the measured NVR case.
+        if path not in values:
             continue
         yield (
             str(channel_id),

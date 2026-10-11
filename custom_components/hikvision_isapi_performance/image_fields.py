@@ -17,10 +17,12 @@ opaque tokens (``close``, ``IrisFirst``, ``LEFTRIGHT``...).
 
 TWO TIERS, per the user's decision (2026-10-11)
 -----------------------------------------------
-Building a control for every discovered domain would create 340 entities
-across the fleet (up to 40 on one device), swamping HA's device page — the
-same objection that cut batch 3's QoS controls from six to one. Measured
-support across the 11 devices with an Image endpoint:
+Building a control for every discovered domain would create 296 entities
+across the fleet (up to 36 on one device, after the config-document gate in
+image_entities.py drops domains whose path the channel does not actually
+carry), swamping HA's device page — the same objection that cut batch 3's QoS
+controls from six to one. Measured support across the 11 devices with an Image
+endpoint (path-level counts; the gate trims device instances, not paths):
 
     28 paths are supported by >= 6 devices  -> tier "core", enabled by default
     37 paths are supported by <  6 devices  -> tier "extra", registered but

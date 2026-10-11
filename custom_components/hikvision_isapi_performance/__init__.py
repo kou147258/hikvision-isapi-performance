@@ -37,7 +37,7 @@ PLATFORMS: list[Platform] = [
     # number.py is never loaded and the platform silently does nothing.
     Platform.NUMBER,
     # v0.9 batch 4: image enum controls (WDR mode, white-balance style,
-    # shutter speed, ...). 138 of the fleet's 340 writable image controls
+    # shutter speed, ...). 116 of the fleet's 296 writable image controls
     # are enumerations, which neither switch nor number can represent. Same
     # trap as NUMBER above: omitting this line means select.py is never
     # loaded and the entities silently never appear.
