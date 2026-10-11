@@ -96,6 +96,65 @@ _install_stub("homeassistant.config_entries", {
 class _EntityRegistryDefaultStub:
     _attr_entity_registry_enabled_default = True
 
+    # v0.9 batch 3: real HA's ``Entity`` base derives these public
+    # properties from the ``_attr_*`` class/instance defaults. The bare
+    # ``type()`` stubs lacked them, so a test written against HA's actual
+    # API (``e.entity_category``) raised AttributeError even though the
+    # entity was correct — which is exactly the trap the ``_number_attr``
+    # helpers below already avoid for NumberEntity.
+    #
+    # Deriving rather than loosening the assertion keeps tests honest:
+    # an entity that forgot ``_attr_entity_category`` now reads as None
+    # (a real defect) instead of silently passing.
+
+    @property
+    def unique_id(self):
+        return getattr(self, "_attr_unique_id", None)
+
+    @property
+    def name(self):
+        # HA falls back to the description's ``name`` when the entity sets
+        # no _attr_name (the description-dataclass pattern sensor.py uses).
+        value = getattr(self, "_attr_name", None)
+        if value is None:
+            desc = getattr(self, "entity_description", None)
+            value = getattr(desc, "name", None) if desc is not None else None
+        return value
+
+    @property
+    def entity_category(self):
+        value = getattr(self, "_attr_entity_category", None)
+        if value is None:
+            desc = getattr(self, "entity_description", None)
+            value = getattr(desc, "entity_category", None) if desc is not None else None
+        return value
+
+    @property
+    def device_class(self):
+        value = getattr(self, "_attr_device_class", None)
+        if value is None:
+            desc = getattr(self, "entity_description", None)
+            value = getattr(desc, "device_class", None) if desc is not None else None
+        return value
+
+    @property
+    def translation_key(self):
+        value = getattr(self, "_attr_translation_key", None)
+        if value is None:
+            desc = getattr(self, "entity_description", None)
+            value = (
+                getattr(desc, "translation_key", None) if desc is not None else None
+            )
+        return value
+
+    @property
+    def icon(self):
+        value = getattr(self, "_attr_icon", None)
+        if value is None:
+            desc = getattr(self, "entity_description", None)
+            value = getattr(desc, "icon", None) if desc is not None else None
+        return value
+
 
 _install_stub("homeassistant.components.camera", {
     "Camera": type("Camera", (_EntityRegistryDefaultStub,), {}),
@@ -190,7 +249,13 @@ def _number_attr(name, default):
     return property(_get)
 
 
-class _NumberEntityStub:
+class _NumberEntityStub(_EntityRegistryDefaultStub):
+    # v0.9 batch 3: inherits _EntityRegistryDefaultStub so NumberEntity gets
+    # the same HA-derived properties (unique_id / name / entity_category /
+    # device_class / translation_key / icon) that the camera / sensor /
+    # switch / binary_sensor stubs already had. Without it, a test written
+    # against HA's real API (``e.entity_category``) raised AttributeError on
+    # number entities specifically, even though the entity set _attr_* right.
     native_min_value = _number_attr("min_value", 0.0)
     native_max_value = _number_attr("max_value", 100.0)
     native_step = _number_attr("step", 1.0)

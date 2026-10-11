@@ -23,12 +23,16 @@ from . import capabilities as _caps
 from .const import (
     DOMAIN,
     ISAPI_INPUT_PROXY_CHANNELS,
+    ISAPI_SYSTEM_NETWORK_DDNS,
+    ISAPI_SYSTEM_NETWORK_SNMP,
     ISAPI_SYSTEM_VIDEO_INPUTS_CHANNELS_MOTION_DETECTION,
 )
 from .coordinator import HikvisionISAPICoordinator
 from .entity import (
     HikvisionISAPIEntity,
     channel_entities_disabled_by_default,
+    network_config_entries,
+    network_config_scalar,
 )
 from .isapi_client import (
     ISAPIConnectionError,
@@ -94,6 +98,20 @@ async def async_setup_entry(
     coordinator.async_add_listener(
         _make_motion_switch_listener(coordinator, entry, async_add_entities)
     )
+
+    # v0.9 batch 3: DDNS / SNMP switches. Registered with its OWN flag —
+    # ``_switch_added`` above latches on the first refresh that has
+    # channels, which happens well before ``async_probe_network_config``
+    # fills ``network_config``, so sharing it would mean these never
+    # register. Registered unconditionally: the builder returns [] for
+    # devices that answer neither endpoint (176.16/17 have no DDNS or SNMP
+    # capture at all), and the listener only latches once something lands.
+    if not getattr(
+        coordinator, "_hikvision_isapi_performance_network_switch_added", False
+    ):
+        coordinator.async_add_listener(
+            _make_network_switch_listener(coordinator, entry, async_add_entities)
+        )
 
 
 def _make_motion_switch_listener(
@@ -341,5 +359,314 @@ class HikvisionISAPIMotionDetectionSwitch(HikvisionISAPIEntity, SwitchEntity):
         )
         if refresh is not None:
             await refresh(self._channel_id)
+        else:
+            await coordinator.async_request_refresh()
+
+
+# ── v0.9 batch 3: DDNS / SNMP enable switches ─────────────────────────
+#
+# Both endpoints carry credentials the integration must never surface:
+# DDNS has ``deviceDomainName``/``userName`` (account identity) and SNMP has
+# ``readCommunity``/``writeCommunity`` (passwords — on 176.10 the write
+# community is literally "publie", which is why no default may be assumed).
+# The parsers in capabilities.py do not return those keys at all, so the
+# only thing an entity here can expose is the enable flag.
+#
+# Because those fields exist in the raw document, write-back MUST mutate the
+# captured XML rather than emit a minimal body: rebuilding
+# <SNMP><SNMPv1c><enabled>..</enabled></SNMPv1c></SNMP> by hand would erase
+# the user's community strings and trap receivers.
+
+
+def _build_ddns_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[SwitchEntity]:
+    """One switch per DDNS entry the device reports.
+
+    Entry count is device-specific: 176.13 reports two entries, the other
+    six report one. All are disabled on the fleet, which is a real state —
+    ``False`` is rendered OFF, never skipped.
+
+    The provider is carried in the entity name (DynDNS on six devices,
+    HiDDNS on 176.18) rather than exposed as a separate low-value sensor.
+    """
+    entries = network_config_entries(coordinator, "ddns")
+    if not entries:
+        return []
+    out: list[SwitchEntity] = []
+    for index, ddns in enumerate(entries, start=1):
+        enabled = ddns.get("enabled")
+        if enabled is None:
+            # Firmware reported the block but not its state — a switch that
+            # can never read would be worse than no switch.
+            continue
+        entry_id = str(ddns.get("id") or index)
+        out.append(
+            HikvisionISAPIDdnsSwitch(
+                coordinator, entry, entry_id, ddns.get("provider"), index
+            )
+        )
+    return out
+
+
+def _build_snmp_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[SwitchEntity]:
+    """One switch per SNMP version the device actually reports.
+
+    Sections absent from a firmware are omitted by the parser, so a device
+    that only implements v1c gets one switch instead of three entities
+    stuck on unknown. On 176.10 all three are present with v1c=false,
+    v2c=true, advanced=false.
+    """
+    snmp = network_config_scalar(coordinator, "snmp")
+    if not snmp:
+        return []
+    sections = snmp.get("sections") or {}
+    out: list[SwitchEntity] = []
+    for section in ("v1c", "v2c", "advanced"):
+        cfg = sections.get(section)
+        if not cfg or cfg.get("enabled") is None:
+            continue
+        out.append(HikvisionISAPISnmpSwitch(coordinator, entry, section))
+    return out
+
+
+def _make_network_switch_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """Incremental listener: register DDNS / SNMP switches after the probe.
+
+    Incremental rather than one-shot-latching: DDNS and SNMP are separate
+    endpoints, and a global latch set by whichever registers first would
+    lock out the other. Tracks registered ``_switch_key`` values so each
+    entity is added exactly once while still allowing later probe results
+    to add more.
+
+    Must stay a plain sync function (v0.7.3 dead-listener defect).
+    """
+    already: set[str] = set(
+        getattr(
+            coordinator, "_hikvision_isapi_performance_network_switch_keys", []
+        )
+        or []
+    )
+
+    def _on_update() -> None:
+        if getattr(
+            coordinator, "_hikvision_isapi_performance_network_switch_added", False
+        ):
+            return
+        candidates = _build_ddns_entities(
+            coordinator, entry
+        ) + _build_snmp_entities(coordinator, entry)
+        new_entities = [e for e in candidates if e._switch_key not in already]
+        if not new_entities:
+            return
+        already.update(e._switch_key for e in new_entities)
+        coordinator._hikvision_isapi_performance_network_switch_keys = list(  # type: ignore[attr-defined]
+            already
+        )
+        coordinator._hikvision_isapi_performance_network_switch_added = bool(  # type: ignore[attr-defined]
+            already
+        )
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPIDdnsSwitch(HikvisionISAPIEntity, SwitchEntity):
+    """Toggle one DDNS entry (v0.9 batch 3).
+
+    Writes device configuration via ``build_ddns_body``, which flips only
+    the targeted entry's ``<enabled>`` — on 176.13 (two entries) enabling
+    entry 2 leaves entry 1 alone, and the provider is preserved.
+
+    Multi-instance (one per DDNS entry), therefore no ``translation_key``:
+    in real HA a translation_key outranks ``_attr_name``, so both of
+    176.13's entries would render under one identical label.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:wan"
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        entry_id: str,
+        provider: str | None,
+        index: int,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._entry_id = entry_id
+        self._switch_key = f"ddns:{entry_id}"
+        self._attr_unique_id = f"{entry.entry_id}_ddns_{entry_id}"
+        # provider is the user's chosen DDNS service, not a secret; naming
+        # it saves a separate single-value sensor.
+        suffix = f" ({provider})" if provider else ""
+        self._attr_name = f"DDNS {index}{suffix}"
+
+    @property
+    def _cfg(self) -> dict[str, Any] | None:
+        for ddns in network_config_entries(self.coordinator, "ddns") or []:
+            if str(ddns.get("id")) == self._entry_id:
+                return ddns
+        return None
+
+    @property
+    def is_on(self) -> bool | None:
+        cfg = self._cfg
+        if cfg is None:
+            return None
+        enabled = cfg.get("enabled")
+        return None if enabled is None else bool(enabled)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_enabled(False)
+
+    async def _set_enabled(self, on: bool) -> None:
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_ddns_body(
+                coordinator.network_config_raw("ddns"),
+                entry_id=self._entry_id,
+                enabled=on,
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write DDNS entry %s: %s", self._entry_id, exc
+            )
+            return
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(ISAPI_SYSTEM_NETWORK_DDNS, body)
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set DDNS entry %s enabled=%s: %s",
+                self._entry_id, on, exc,
+            )
+            return
+
+        cfg = self._cfg
+        if cfg is not None:
+            cfg["enabled"] = on
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_network_config", None)
+        if refresh is not None:
+            await refresh("ddns")
+        else:
+            await coordinator.async_request_refresh()
+
+
+class HikvisionISAPISnmpSwitch(HikvisionISAPIEntity, SwitchEntity):
+    """Toggle one SNMP version (v1c / v2c / v3-advanced).
+
+    Writes device configuration via ``build_snmp_body``, which flips only the
+    targeted section's ``<enabled>`` so the community strings and the trap
+    receiver list survive — a hand-built minimal body would erase both.
+
+    The community strings are deliberately unreachable here: the parser
+    never returns them. Only the enable flag is exposed.
+
+    Multi-instance (one per SNMP section), therefore no ``translation_key``.
+    """
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:router-network"
+
+    # section key -> user-facing label
+    _SNMP_LABELS = {
+        "v1c": "SNMP v1",
+        "v2c": "SNMP v2c",
+        "advanced": "SNMP v3",
+    }
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        section: str,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._section = section
+        self._switch_key = f"snmp:{section}"
+        self._attr_unique_id = f"{entry.entry_id}_snmp_{section}"
+        self._attr_name = self._SNMP_LABELS.get(section, f"SNMP {section}")
+
+    @property
+    def _cfg(self) -> dict[str, Any] | None:
+        snmp = network_config_scalar(self.coordinator, "snmp")
+        if not snmp:
+            return None
+        return (snmp.get("sections") or {}).get(self._section)
+
+    @property
+    def is_on(self) -> bool | None:
+        cfg = self._cfg
+        if cfg is None:
+            return None
+        enabled = cfg.get("enabled")
+        return None if enabled is None else bool(enabled)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_enabled(False)
+
+    async def _set_enabled(self, on: bool) -> None:
+        coordinator = self.coordinator
+        try:
+            body = _caps.build_snmp_body(
+                coordinator.network_config_raw("snmp"),
+                section=self._section,
+                enabled=on,
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Refusing to write SNMP section %s: %s", self._section, exc
+            )
+            return
+        try:
+            async with ISAPIClient(
+                host=coordinator._host,
+                port=coordinator._port,
+                username=coordinator._username,
+                password=coordinator._password,
+                verify_ssl=coordinator._verify_ssl,
+                use_https=coordinator._use_https,
+                timeout=10,
+            ) as client:
+                await client.put_xml(ISAPI_SYSTEM_NETWORK_SNMP, body)
+        except (ISAPIConnectionError, ISAPIError) as exc:
+            _LOGGER.warning(
+                "Failed to set SNMP %s enabled=%s: %s",
+                self._section, on, exc,
+            )
+            return
+
+        cfg = self._cfg
+        if cfg is not None:
+            cfg["enabled"] = on
+        self.async_write_ha_state()
+        refresh = getattr(coordinator, "async_refresh_network_config", None)
+        if refresh is not None:
+            await refresh("snmp")
         else:
             await coordinator.async_request_refresh()

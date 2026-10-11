@@ -88,6 +88,61 @@ class HikvisionISAPIEntity(CoordinatorEntity[HikvisionISAPICoordinator]):
         super()._handle_coordinator_update()
 
 
+def network_config_entries(
+    coordinator: HikvisionISAPICoordinator, key: str
+) -> list[dict[str, Any]] | None:
+    """v0.9 batch 3: list-valued configuration for one probed endpoint.
+
+    ``network_config`` lives on the **coordinator**, not on ``coordinator.data``
+    — it is filled by a one-shot background probe rather than the 30 s poll
+    (see ``async_probe_network_config``). So the usual
+    ``HikvisionISAPISensorDescription.value_fn(data)`` signature cannot reach
+    it, and every platform needs the same three-way distinction:
+
+      * endpoint never answered          -> None   (build no entity)
+      * endpoint answered, nothing there -> []     (build no entity)
+      * endpoint answered with entries   -> [...]  (build one entity each)
+
+    Centralising it here means sensor / switch / number / binary_sensor all
+    gate identically, instead of four slightly different spellings of the
+    same missing-key dance drifting apart.
+    """
+    parsed = getattr(coordinator, "network_config_value", None)
+    if parsed is None:
+        return None
+    value = parsed(key)
+    if value is None:
+        return None
+    # Type-guard: ``list(dict)`` silently yields the KEYS, so passing a
+    # dict-valued endpoint here would produce a list of field names that
+    # looks plausible and breaks downstream. Refuse instead.
+    if not isinstance(value, list):
+        return None
+    return list(value)
+
+
+def network_config_scalar(
+    coordinator: HikvisionISAPICoordinator, key: str
+) -> dict[str, Any] | None:
+    """v0.9 batch 3: dict-valued configuration for one probed endpoint.
+
+    For endpoints whose parser returns a single mapping (SNMP, RTSP
+    certificate) rather than a list of blocks. Same None-vs-missing
+    contract as ``network_config_entries``.
+    """
+    getter = getattr(coordinator, "network_config_value", None)
+    if getter is None:
+        return None
+    value = getter(key)
+    if value is None:
+        return None
+    # Type-guard, symmetric with network_config_entries: a list-valued
+    # endpoint (httpHosts, QoS, DDNS) passed here must not be coerced.
+    if not isinstance(value, dict):
+        return None
+    return dict(value)
+
+
 def channel_entities_disabled_by_default(
     coordinator: HikvisionISAPICoordinator, channel_id: Any
 ) -> bool:

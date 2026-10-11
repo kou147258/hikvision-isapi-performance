@@ -44,6 +44,7 @@ from .coordinator import HikvisionISAPICoordinator
 from .entity import (
     HikvisionISAPIEntity,
     channel_entities_disabled_by_default,
+    network_config_entries,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -161,6 +162,34 @@ def _dev_time_abnormal(
     return delta > DEVICE_TIME_ABNORMAL_THRESHOLD_SECONDS
 
 
+def _time_mode_is_manual(time_mode: str | None) -> bool | None:
+    """True when the device clock is set to ``manual`` rather than NTP.
+
+    v0.9 batch 3. This is the **root cause** counterpart to
+    ``_dev_time_abnormal`` (which detects the **symptom**: a clock already
+    more than 24 h off). A device in manual mode never re-synchronises, so
+    its clock drifts freely until it eventually trips the abnormal sensor —
+    but by then timestamps, recording schedules and time-based automations
+    have been silently wrong for a while.
+
+    Probed on the fleet: 9 of 12 devices run ``manual``
+    (176.10/12/13/16/17/51/52/53/65), only 3 run ``NTP``
+    (176.18/64, 192.168.10.17). 176.10 is the instructive case: its clock
+    is currently correct so ``_dev_time_abnormal`` reads OFF, yet it is in
+    manual mode and will drift — manual=ON while abnormal=OFF is a real
+    state that exposing only one of the two would hide.
+
+    Returns:
+    - ``True``  when timeMode is literally ``manual`` (case-insensitive)
+    - ``False`` when the device reports any other mode (e.g. ``NTP``)
+    - ``None``  when the mode is unknown/empty — HA renders "unknown",
+      never a false "all is well"
+    """
+    if not time_mode:
+        return None
+    return time_mode.strip().lower() == "manual"
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -180,6 +209,13 @@ async def async_setup_entry(
         # quirks (where the v0.6.25 heuristic didn't fire) are
         # surfaced on the device card instead of buried in logs.
         HikvisionISAPIMemCalibrationWarnBinarySensor(coordinator, entry),
+        # v0.9 batch 3: timeMode=manual is the ROOT CAUSE behind the
+        # symptom ``dev_time_abnormal`` reports. 9 of 12 fleet devices run
+        # manual, so their clocks drift freely; 176.65 has already drifted
+        # to 2004-05 (dead CMOS battery). Registered statically like its
+        # sibling above — both read coordinator.data, which is None at
+        # setup time, so both render unknown until the first refresh.
+        HikvisionISAPITimeModeManualBinarySensor(coordinator, entry),
     ]
     for ch in coordinator.channels:
         entities.extend(_entities_for_channel(coordinator, entry, ch))
@@ -250,6 +286,19 @@ async def async_setup_entry(
     ):
         coordinator.async_add_listener(
             _make_dome_state_listener(coordinator, entry, async_add_entities)
+        )
+
+    # v0.9 batch 3: late-arrival listener for the event-push-broken
+    # diagnostics. ``network_config`` is filled by the one-shot background
+    # probe (not the 30 s poll), so it is empty at setup time and this
+    # listener does the registering. Registered unconditionally; it no-ops
+    # on devices whose httpHosts lacks ``httpBroken`` (176.13 carries an
+    # ANPR child instead) and latches after one successful registration.
+    if not getattr(
+        coordinator, "_hikvision_isapi_performance_network_binary_added", False
+    ):
+        coordinator.async_add_listener(
+            _make_network_binary_listener(coordinator, entry, async_add_entities)
         )
 
 
@@ -997,4 +1046,175 @@ class HikvisionISAPIDomeStateBinarySensor(
         if value is None:
             return None
         return bool(value)
+
+
+class HikvisionISAPITimeModeManualBinarySensor(
+    HikvisionISAPIEntity, BinarySensorEntity
+):
+    """Device clock is set to manual instead of NTP (v0.9 batch 3).
+
+    ON means ``timeMode=manual``, i.e. the clock will never re-synchronise
+    and drifts freely. This is the **root cause** behind what
+    ``HikvisionISAPIDevTimeAbnormalBinarySensor`` reports as a symptom once
+    the drift exceeds 24 h.
+
+    Both entities are deliberately kept. On 176.10 the clock is currently
+    correct, so abnormal reads OFF while manual reads ON — that combination
+    is a real and useful state ("will drift, has not yet") which exposing
+    only one of the two would hide.
+
+    Probed across the fleet: manual on 9 of 12 devices
+    (176.10/12/13/16/17/51/52/53/65), NTP on 3 (176.18/64, 192.168.10.17).
+
+    Deliberately NOT a device-clock TIMESTAMP entity: 176.65's CMOS battery
+    has failed and its clock reads 2004-05, so a timestamp built from the
+    device's own ``localTime`` would display a wrong date there. Surfacing
+    the misconfiguration is actionable; surfacing the wrong timestamp is
+    not. ``_last_boot_time`` in sensor.py already anchors on host time for
+    the same reason.
+
+    Device class PROBLEM so HA renders it red and wires it into the standard
+    "this device has a problem" flow. User-visible (not DIAGNOSTIC), matching
+    its sibling ``dev_time_abnormal``.
+    """
+
+    _attr_translation_key = "time_mode_manual"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{entry.entry_id}_time_mode_manual"
+        self._attr_name = "时间未自动同步"
+        self._attr_icon = "mdi:clock-alert-outline"
+
+    @property
+    def is_on(self) -> bool | None:
+        data = self.coordinator.data
+        if data is None:
+            return None
+        time_info = getattr(data, "time_info", None) or {}
+        return _time_mode_is_manual(time_info.get("time_mode"))
+
+
+class HikvisionISAPIPushHostBrokenBinarySensor(
+    HikvisionISAPIEntity, BinarySensorEntity
+):
+    """One push destination reports itself unreachable (v0.9 batch 3).
+
+    Reads ``httpBroken`` from ``/Event/notification/httpHosts``. ON means
+    the device considers that HTTP push destination broken — i.e. event
+    notifications to it are failing. On 176.10 the first entry points at
+    ``:8123``, the user's own Home Assistant instance, so this is the
+    direct health signal for v0.8's alert-based push path.
+
+    Tri-state: ``httpBroken`` is **inconsistently present** across the
+    fleet — 176.10/12/16/17 report it, 176.13 carries an ``ANPR`` child
+    instead — so the builder skips hosts that never reported the field
+    rather than asserting "healthy". Conflating None with False would claim
+    a push destination works on a device that never said so.
+
+    Multi-instance (one per push host), therefore **no translation_key**:
+    in real HA a translation_key outranks ``_attr_name``, so all three of
+    176.10's hosts would render under one identical label. This is the
+    shadowing defect v0.8 removed from the per-channel entities.
+
+    The host's target address and username are never exposed — the parser
+    does not return them — so the label carries only the entry id.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        host_id: str,
+        index: int,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self._host_id = host_id
+        self._attr_unique_id = f"{entry.entry_id}_push_host_{host_id}_broken"
+        self._attr_name = f"事件推送主机 {index} 连接异常"
+        self._attr_icon = "mdi:lan-disconnect"
+
+    @property
+    def is_on(self) -> bool | None:
+        hosts = network_config_entries(self.coordinator, "http_hosts")
+        if not hosts:
+            return None
+        for host in hosts:
+            if host.get("id") == self._host_id:
+                broken = host.get("broken")
+                return None if broken is None else bool(broken)
+        return None
+
+
+def _build_push_host_broken_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[BinarySensorEntity]:
+    """Build one push-broken diagnostic per host that reports the field.
+
+    Returns ``[]`` while ``network_config`` is still empty (the normal
+    state at setup time, since the probe is a deferred background task),
+    for devices whose httpHosts endpoint did not answer, and for hosts
+    whose firmware omits ``httpBroken`` entirely (176.13).
+    """
+    hosts = network_config_entries(coordinator, "http_hosts")
+    if not hosts:
+        return []
+    entities: list[BinarySensorEntity] = []
+    for index, host in enumerate(hosts, start=1):
+        if host.get("broken") is None:
+            # Field absent on this firmware — creating the entity would
+            # yield a permanently-unknown diagnostic.
+            continue
+        host_id = str(host.get("id") or index)
+        entities.append(
+            HikvisionISAPIPushHostBrokenBinarySensor(
+                coordinator, entry, host_id, index
+            )
+        )
+    return entities
+
+
+def _make_network_binary_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """One-shot listener: register push-broken diagnostics after the probe.
+
+    ``network_config`` is filled by ``async_probe_network_config`` in a
+    background task, so platforms are forwarded long before it exists.
+    Without this listener the entities would never appear — the same
+    late-arrival race v0.7.3 hit with storage sensors.
+
+    Must stay a plain sync function: HA's ``async_add_listener`` expects
+    ``Callable[[], None]`` and calls callbacks synchronously, discarding
+    the return value, so an ``async def`` here would never run its body
+    (the v0.7.3 dead-listener defect).
+
+    Only latches when it actually registered something, so a device whose
+    httpHosts lacks ``httpBroken`` keeps being re-evaluated instead of
+    silently locking out a later probe result.
+    """
+
+    def _on_update() -> None:
+        if getattr(
+            coordinator, "_hikvision_isapi_performance_network_binary_added", False
+        ):
+            return
+        new_entities = _build_push_host_broken_entities(coordinator, entry)
+        if not new_entities:
+            return
+        coordinator._hikvision_isapi_performance_network_binary_added = True  # type: ignore[attr-defined]
+        async_add_entities(new_entities)
+
+    return _on_update
 

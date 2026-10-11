@@ -101,7 +101,11 @@
       "camera_icr_steps": {"name": "ICR Total Switches"},
       "camera_focus_reverse_times": {"name": "Focus Reverse Times"},
       "memory_type": {"name": "Memory Type"},
-      "battery_allowance": {"name": "Battery Allowance"}
+      "battery_allowance": {"name": "Battery Allowance"},
+      "http_hosts_count": {"name": "Event Push Hosts"},
+      "snmp_listen_port": {"name": "SNMP Listen Port"},
+      "rtsp_certificate_type": {"name": "RTSP Authentication"},
+      "rtsp_algorithm": {"name": "RTSP Digest Algorithm"}
     },
     "switch": {
       "recording": {"name": "Recording"}
@@ -115,7 +119,8 @@
       "channel_motion": {"name": "Motion Detected"},
       "device_online": {"name": "Device Online"},
       "dev_time_abnormal": {"name": "Device Time Abnormal"},
-      "mem_calibration_warn": {"name": "Memory Calibration Suspect"}
+      "mem_calibration_warn": {"name": "Memory Calibration Suspect"},
+      "time_mode_manual": {"name": "Time Not Auto-Synced"}
     }
   }
 }

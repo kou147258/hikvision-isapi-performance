@@ -47,6 +47,8 @@ from .coordinator import HikvisionISAPIData, HikvisionISAPICoordinator
 from .entity import (
     HikvisionISAPIEntity,
     channel_entities_disabled_by_default,
+    network_config_entries,
+    network_config_scalar,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -876,6 +878,22 @@ async def async_setup_entry(
     ):
         coordinator.async_add_listener(
             _make_status_extras_listener(
+                coordinator, entry, async_add_entities
+            ),
+        )
+
+    # v0.9 batch 3: late-arrival listener for the network / security config
+    # sensors (push-host count, SNMP listen port, RTSP certificate). The
+    # one-shot background probe fills ``coordinator.network_config`` well
+    # after platforms are forwarded, so the synchronous build at setup time
+    # returns []. Registered unconditionally; each sensor is individually
+    # gated inside the builder, and the listener latches only after
+    # registering something.
+    if not getattr(
+        coordinator, "_hikvision_isapi_performance_network_sensor_added", False
+    ):
+        coordinator.async_add_listener(
+            _make_network_config_listener(
                 coordinator, entry, async_add_entities
             ),
         )
@@ -1934,3 +1952,170 @@ class HikvisionISAPISensor(HikvisionISAPIEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+# ── v0.9 batch 3: network / security configuration sensors ───────────
+#
+# These read ``coordinator.network_config`` (the probe-once cache) rather
+# than ``coordinator.data``, so they need their own entity class: the
+# ``value_fn`` signature is ``(coordinator) -> value``, not ``(data) ->
+# value``. They are single-instance device-level sensors, so unlike the
+# per-host / per-entry entities elsewhere in this batch they DO carry a
+# translation_key (the v0.8 shadowing defect only bites multi-instance
+# entities that share one key).
+
+
+def _http_hosts_count(coordinator: HikvisionISAPICoordinator) -> int | None:
+    hosts = network_config_entries(coordinator, "http_hosts")
+    return None if hosts is None else len(hosts)
+
+
+def _snmp_listen_port(coordinator: HikvisionISAPICoordinator) -> int | None:
+    snmp = network_config_scalar(coordinator, "snmp")
+    return None if snmp is None else snmp.get("listen_port")
+
+
+def _rtsp_certificate_type(coordinator: HikvisionISAPICoordinator) -> str | None:
+    rtsp = network_config_scalar(coordinator, "rtsp")
+    return None if rtsp is None else rtsp.get("certificate_type")
+
+
+def _rtsp_algorithm(coordinator: HikvisionISAPICoordinator) -> str | None:
+    rtsp = network_config_scalar(coordinator, "rtsp")
+    return None if rtsp is None else rtsp.get("algorithm_type")
+
+
+_NETWORK_SENSOR_SPECS: tuple[HikvisionISAPISensorDescription, ...] = (
+    HikvisionISAPISensorDescription(
+        key="http_hosts_count",
+        translation_key="http_hosts_count",
+        name="事件推送主机数",
+        icon="mdi:lan-connect",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_http_hosts_count,
+    ),
+    HikvisionISAPISensorDescription(
+        key="snmp_listen_port",
+        translation_key="snmp_listen_port",
+        name="SNMP 监听端口",
+        icon="mdi:lan",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_snmp_listen_port,
+    ),
+    HikvisionISAPISensorDescription(
+        key="rtsp_certificate_type",
+        translation_key="rtsp_certificate_type",
+        name="RTSP 认证方式",
+        icon="mdi:certificate",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_rtsp_certificate_type,
+    ),
+    HikvisionISAPISensorDescription(
+        key="rtsp_algorithm",
+        translation_key="rtsp_algorithm",
+        name="RTSP 摘要算法",
+        icon="mdi:shield-key",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_rtsp_algorithm,
+    ),
+)
+
+
+def _build_network_config_entities(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+) -> list[SensorEntity]:
+    """Build the read-only network/security config sensors.
+
+    Each sensor is gated on its own endpoint having been probed AND the
+    specific field being present, so a device gets only the sensors it can
+    actually populate:
+
+      * http_hosts_count  — httpHosts answered (12/12 on the fleet)
+      * snmp_listen_port  — SNMP answered with a listenPort (6/12)
+      * rtsp_certificate_type / rtsp_algorithm — RTSP answered (3/12), and
+        the algorithm sensor is skipped on 176.65, which reports a
+        certificate type but no SecurityAlgorithm child.
+
+    Returns ``[]`` while ``network_config`` is still empty (normal at setup
+    time, since the probe is a deferred background task) so the listener
+    below does the registering.
+    """
+    descs: list[HikvisionISAPISensorDescription] = []
+
+    if network_config_entries(coordinator, "http_hosts") is not None:
+        descs.append(_NETWORK_SENSOR_SPECS[0])  # http_hosts_count
+
+    snmp = network_config_scalar(coordinator, "snmp")
+    if snmp and snmp.get("listen_port") is not None:
+        descs.append(_NETWORK_SENSOR_SPECS[1])  # snmp_listen_port
+
+    rtsp = network_config_scalar(coordinator, "rtsp")
+    if rtsp:
+        if rtsp.get("certificate_type") is not None:
+            descs.append(_NETWORK_SENSOR_SPECS[2])  # rtsp_certificate_type
+        if rtsp.get("algorithm_type") is not None:
+            descs.append(_NETWORK_SENSOR_SPECS[3])  # rtsp_algorithm
+
+    return [
+        HikvisionISAPINetworkSensor(coordinator, entry, d) for d in descs
+    ]
+
+
+def _make_network_config_listener(
+    coordinator: HikvisionISAPICoordinator,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+):
+    """One-shot listener: register network config sensors after the probe.
+
+    ``network_config`` is filled by ``async_probe_network_config`` in a
+    background task, so it is empty when platforms are first forwarded.
+    Without this the sensors would never appear — the same late-arrival
+    race v0.7.3 hit with storage sensors.
+
+    Must stay a plain sync function (v0.7.3 dead-listener defect). Only
+    latches once something was actually registered, so a device with none
+    of these endpoints keeps being re-evaluated instead of locking out a
+    later probe result.
+    """
+
+    def _on_update() -> None:
+        if getattr(
+            coordinator, "_hikvision_isapi_performance_network_sensor_added", False
+        ):
+            return
+        new_entities = _build_network_config_entities(coordinator, entry)
+        if not new_entities:
+            return
+        coordinator._hikvision_isapi_performance_network_sensor_added = True  # type: ignore[attr-defined]
+        async_add_entities(new_entities)
+
+    return _on_update
+
+
+class HikvisionISAPINetworkSensor(HikvisionISAPIEntity, SensorEntity):
+    """Sensor reading ``coordinator.network_config`` (v0.9 batch 3).
+
+    Differs from ``HikvisionISAPISensor`` only in what ``value_fn``
+    receives: the coordinator (for the probe-once cache) instead of
+    ``coordinator.data``. Gated by construction, so it never renders a
+    permanent unknown for an endpoint the device does not expose.
+    """
+
+    entity_description: HikvisionISAPISensorDescription
+
+    def __init__(
+        self,
+        coordinator: HikvisionISAPICoordinator,
+        entry: ConfigEntry,
+        description: HikvisionISAPISensorDescription,
+    ) -> None:
+        super().__init__(coordinator, entry)
+        self.entity_description = description
+        self._attr_unique_id = f"{entry.entry_id}_{description.key}"
+
+    @property
+    def native_value(self) -> Any:
+        return self.entity_description.value_fn(self.coordinator)

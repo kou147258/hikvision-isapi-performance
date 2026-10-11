@@ -101,7 +101,11 @@
       "camera_icr_steps": {"name": "ICR 累计切换次数"},
       "camera_focus_reverse_times": {"name": "对焦往返次数"},
       "memory_type": {"name": "内存类型"},
-      "battery_allowance": {"name": "电池余量"}
+      "battery_allowance": {"name": "电池余量"},
+      "http_hosts_count": {"name": "事件推送主机数"},
+      "snmp_listen_port": {"name": "SNMP 监听端口"},
+      "rtsp_certificate_type": {"name": "RTSP 认证方式"},
+      "rtsp_algorithm": {"name": "RTSP 摘要算法"}
     },
     "switch": {
       "recording": {"name": "录像"}
@@ -115,7 +119,8 @@
       "channel_motion": {"name": "运动检测"},
       "device_online": {"name": "设备在线"},
       "dev_time_abnormal": {"name": "设备时间异常"},
-      "mem_calibration_warn": {"name": "内存换算疑似异常"}
+      "mem_calibration_warn": {"name": "内存换算疑似异常"},
+      "time_mode_manual": {"name": "时间未自动同步"}
     }
   }
 }
