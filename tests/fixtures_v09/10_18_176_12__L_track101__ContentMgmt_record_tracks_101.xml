@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<Track version="2.0">
+
+<id>101</id>
+
+<Channel>101</Channel>
+
+<Enable>true</Enable>
+
+<Description>trackType=standard,trackType=video,codecType=H.264-BP,resolution=1920x1080,framerate=1.960000 fps,bitrate=1792 kbps</Description>
+
+<TrackGUID>00000000-0000-0000-0000-000000000000</TrackGUID>
+
+<DefaultRecordingMode>CMR</DefaultRecordingMode>
+
+<LoopEnable>true</LoopEnable>
+
+<SrcDescriptor>
+
+<SrcGUID>00000000-0000-0000-0000-000000000000</SrcGUID>
+
+<SrcChannel>1</SrcChannel>
+
+<StreamHint>trackType=standard,trackType=video,codecType=H.264-BP,resolution=1920x1080,framerate=1.960000 fps,bitrate=1792 kbps</StreamHint>
+
+<SrcDriver>RTSP</SrcDriver>
+
+<SrcType>H.264-BP</SrcType>
+
+<SrcUrl>rtsp://localhost/ISAPI/Streaming/channels/101</SrcUrl>
+
+<SrcType>DESCRIBE, SETUP, PLAY, TEARDOWN</SrcType>
+
+<SrcLogin>USER</SrcLogin>
+
+</SrcDescriptor>
+
+<TrackSchedule>
+
+<ScheduleBlockList>
+
+<ScheduleBlock ScheduleActionSize="8">
+
+<ScheduleBlockGUID>{00000000-0000-0000-0000-000000000000}</ScheduleBlockGUID>
+
+<ScheduleBlockType>www.hikvision.com/racm/schedule/ver10</ScheduleBlockType>
+
+</ScheduleBlock>
+
+</ScheduleBlockList>
+
+</TrackSchedule>
+
+<CustomExtensionList>
+
+<CustomExtension>
+
+<CustomExtensionName>www.hikvision.com/RaCM/trackExt/ver10</CustomExtensionName>
+
+<enableSchedule>false</enableSchedule>
+
+<PreRecordTimeSeconds>5</PreRecordTimeSeconds>
+
+<PostRecordTimeSeconds>5</PostRecordTimeSeconds>
+
+</CustomExtension>
+
+</CustomExtensionList>
+
+<Duration>P7DT0H</Duration>
+
+<durationEnabled>false</durationEnabled>
+
+</Track>

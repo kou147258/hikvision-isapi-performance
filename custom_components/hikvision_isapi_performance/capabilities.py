@@ -104,6 +104,13 @@ __all__ = [
     "normalize_token",
     "match_option_token",
     "effective_range",
+    # v0.9 batch 5 — record-track stream parameters (fills the recorder
+    # codec/resolution/bitrate gap). Frame rate is parsed but must not be
+    # used to fill the encoding frame rate; see parse_track_description.
+    "parse_track_description",
+    "fill_stream_gaps",
+    "track_id_for_channel",
+    "track_ids_for_channels",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -1648,3 +1655,223 @@ def effective_range(
     if value is None:
         return (lo, hi)
     return (min(lo, value), max(hi, value))
+
+
+# ── 12. v0.9 batch 5: record-track stream parameters ──────────────────
+#
+# ``/ContentMgmt/record/tracks/{trackId}`` is available on all 12 fleet
+# devices and embeds stream parameters in its ``<Description>``:
+#
+#   trackType=standard,trackType=video,codecType=H.264-BP,
+#   resolution=3840x2160,framerate=1.960000 fps,bitrate=16384 kbps
+#
+# This matters because it fills the gap the user reported at the start of
+# this work: NVR channels showing no codec / resolution / bitrate. v0.8
+# concluded there was no data source, since the local NVR (DS-7708N-I4
+# V4.1.18) returns 403 on /Streaming/channels. The three recorders
+# (176.64, 176.65, 192.168.10.17) all answer this endpoint.
+#
+# BUT only two of the four fields may be used to fill that gap. A
+# cross-comparison of both sources on the 10 devices that answer each
+# (verify_v09_tracks_vs_streaming.py) measured:
+#
+#   resolution  10/10 agree  -> safe
+#   bitrate     10/10 agree  -> safe
+#   codec        9/10 agree  -> usable, but kept verbatim: 192.168.10.17
+#                               reports H.264-BP here and H.265 from
+#                               /Streaming/channels, and that same device
+#                               reports fps=0.00 there, so neither source is
+#                               clearly authoritative. Normalising or
+#                               preferring one would hide the disagreement.
+#   framerate     1/10 agree -> DIFFERENT MEANING, must never be mixed
+#
+# The frame-rate divergence is the trap. On the recorders both sources say
+# 25.00, but on all 9 IPCs this endpoint says 0.64–2.08 while
+# /Streaming/channels says 20–25. A 4K stream at 16384 kbps is not encoded at
+# 1.96 fps — this field is the rate frames were actually written to the
+# recording track, and the IPCs record on events. Exposing it as "frame rate"
+# would put 1.96 next to the existing 25 fps entity: two values under one
+# name, which is worse than the gap it was meant to close.
+#
+# So the parse keeps the value (it is real data about recording) but labels
+# its semantics, and the gap-filler refuses to use it.
+
+_TRACK_CODEC_RE = re.compile(r"codecType=([^,]+)")
+_TRACK_RES_RE = re.compile(r"resolution=([^,]+)")
+_TRACK_FPS_RE = re.compile(r"framerate=([\d.]+)\s*fps")
+_TRACK_BITRATE_RE = re.compile(r"bitrate=(\d+)\s*kbps")
+
+_RESOLUTION_RE = re.compile(r"^(\d+)x(\d+)$")
+
+# trackId suffix per stream tier. Only the two tiers the user selected
+# (sensor.ACTIVE_TIERS = main + sub) are mapped. Third/fourth stream are
+# deliberately absent: /Streaming/channels uses suffix "04" for the third
+# stream (see _streaming_id_candidates), and there is no fleet capture
+# proving record/tracks uses the same suffix. Guessing "103" could silently
+# return another channel's parameters, which is worse than no entity.
+_TRACK_TIER_SUFFIX = {1: "01", 2: "02"}
+
+
+def parse_track_description(root: ET.Element | None) -> dict[str, Any] | None:
+    """Extract stream parameters from a record-track ``<Description>``.
+
+    Tolerates the real firmware variance found in the captures: the root
+    element is ``<Track version="2.0">`` on 18 of 22 files and
+    ``version="1.0"`` on 4, and the second Description field is
+    ``contentType=video`` on the recorders but ``trackType=video`` on the
+    IPCs. Neither affects the four fields wanted here, so the description is
+    located by tag name and the fields are matched independently rather than
+    by one positional pattern.
+
+    Independent matching also means a partial description still yields what it
+    has: a firmware that dropped ``bitrate`` would give codec/resolution with
+    ``bitrate_kbps=None`` instead of losing everything and falling back to
+    unknown.
+
+    Returns None when there is no Description at all (an error-status body
+    must not be mistaken for track data) or when none of the four fields can
+    be recognised.
+
+    ``frame_rate_semantics`` is always ``"record_track"`` — see the
+    module-level note. Callers must not treat that number as an encoding rate.
+    """
+    if root is None:
+        return None
+
+    desc: str | None = None
+    for el in root.iter():
+        if _local_tag(el) == "Description":
+            desc = el.text or ""
+            break
+    if not desc or not desc.strip():
+        return None
+
+    codec_m = _TRACK_CODEC_RE.search(desc)
+    res_m = _TRACK_RES_RE.search(desc)
+    fps_m = _TRACK_FPS_RE.search(desc)
+    bitrate_m = _TRACK_BITRATE_RE.search(desc)
+    if not (codec_m or res_m or fps_m or bitrate_m):
+        return None
+
+    fps: float | None = None
+    if fps_m is not None:
+        try:
+            fps = float(fps_m.group(1))
+        except ValueError:
+            fps = None
+
+    return {
+        "codec": codec_m.group(1).strip() if codec_m else None,
+        "resolution": res_m.group(1).strip() if res_m else None,
+        "frame_rate": fps,
+        "bitrate_kbps": _as_int(bitrate_m.group(1)) if bitrate_m else None,
+        "frame_rate_semantics": "record_track",
+    }
+
+
+# (track key, streaming-detail key) for the fields this may fill.
+# ``frame_rate`` is intentionally absent — see parse_track_description.
+_STREAM_GAP_FIELDS = (
+    ("codec", "video_codec"),
+    ("resolution", "video_resolution"),
+    ("bitrate_kbps", "video_bitrate_kbps"),
+)
+
+
+def _is_missing(value: Any) -> bool:
+    """True for None, blank string, or zero — all "no usable reading".
+
+    Zero counts as missing because a stream at 0 fps / 0 kbps does not exist.
+    Measured: 192.168.10.17 reports ``video_frame_rate=0.00`` from
+    /Streaming/channels. Treating that as a real value would both block the
+    fill and leave the entity displaying 0.00.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (int, float)):
+        return value == 0
+    return False
+
+
+def fill_stream_gaps(
+    existing: dict[str, Any] | None, track: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Return ``existing`` with codec/resolution/bitrate filled from ``track``.
+
+    Fills only gaps — a value already present is never overwritten. That is
+    what keeps 192.168.10.17's contradictory codec honest: its
+    /Streaming/channels says H.265 and this endpoint says H.264-BP, and
+    replacing one with the other would silently pick a side.
+
+    Frame rate is never filled from a track, for the reason documented above.
+    An existing invalid frame rate (0.0) is normalised to None so the entity
+    renders unknown rather than a wrong 0.00 — the tri-state discipline from
+    v0.8: "device never reported this" is not the same as a value.
+
+    When ``video_resolution`` is filled, width/height are derived too, because
+    the per-channel sensors read those keys separately. Derivation happens only
+    on a well-formed ``WxH`` string, so an unexpected value fills the string
+    and leaves the numbers alone.
+
+    Returns a new dict; the input is not mutated (the coordinator caches it).
+    """
+    out = dict(existing or {})
+    if not track:
+        return out
+
+    for src, dst in _STREAM_GAP_FIELDS:
+        if src not in track:
+            continue
+        new_value = track[src]
+        if _is_missing(new_value) or not _is_missing(out.get(dst)):
+            continue
+        out[dst] = new_value
+        if dst == "video_resolution":
+            m = _RESOLUTION_RE.match(str(new_value).strip())
+            if m:
+                out["video_resolution_width"] = int(m.group(1))
+                out["video_resolution_height"] = int(m.group(2))
+
+    if "video_frame_rate" in out and _is_missing(out["video_frame_rate"]):
+        out["video_frame_rate"] = None
+
+    return out
+
+
+def track_id_for_channel(channel_id: Any, tier: Any) -> str | None:
+    """Build the record-track id for one channel and stream tier.
+
+    Uses the same ``{channel}{tier:02d}`` convention as
+    ``_streaming_id_candidates`` in sensor.py and ``track_ids`` above (v0.8's
+    recording search), so NVR channel 1's main stream is ``"101"`` and channel
+    13's is ``"1301"``. No separate mapping table is needed.
+
+    Returns None for a non-numeric channel id and for any tier outside
+    ``_TRACK_TIER_SUFFIX`` — guessing a suffix would read another channel's
+    parameters, which is worse than leaving the entity unknown.
+    """
+    text = "" if channel_id is None else str(channel_id).strip()
+    if not text.isdigit():
+        return None
+    try:
+        tier_num = int(tier)
+    except (TypeError, ValueError):
+        return None
+    suffix = _TRACK_TIER_SUFFIX.get(tier_num)
+    if suffix is None:
+        return None
+    return f"{int(text)}{suffix}"
+
+
+def track_ids_for_channels(
+    channel_ids: Any, tier: Any = 1
+) -> list[str]:
+    """Track ids for a list of channels, skipping unusable ones."""
+    out: list[str] = []
+    for cid in channel_ids or []:
+        tid = track_id_for_channel(cid, tier)
+        if tid is not None:
+            out.append(tid)
+    return out
