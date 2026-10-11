@@ -169,6 +169,27 @@ ISAPI_SYSTEM_TWO_WAY_AUDIO_CHANNELS: Final = (
     "/ISAPI/System/TwoWayAudio/channels"
 )
 
+# v0.9 batch 5: record-track stream parameters — the data source that fills
+# the recorder codec/resolution/bitrate gap the user reported at the start.
+#
+# /Streaming/channels returns 403 on the local NVR (DS-7708N-I4 V4.1.18) and
+# the far-relay NVR exposes only 604/704 for channels 6/7, so v0.8 concluded
+# there was no source for those fields. This endpoint answers on all 12 fleet
+# devices and embeds the parameters in <Description>:
+#   trackType=standard,trackType=video,codecType=H.264-BP,
+#   resolution=3840x2160,framerate=25.0 fps,bitrate=16384 kbps
+#
+# The trackId follows the same {channel}{tier:02d} convention as the
+# recording search (101 = channel 1 main stream, 1301 = channel 13).
+#
+# Only codec / resolution / bitrate are used from it. Its "framerate" is the
+# rate frames were written to the recording track (0.64–2.08 fps on the 9 IPCs,
+# which record on events), NOT the encoding rate (20–25 fps from
+# /Streaming/channels) — see capabilities.parse_track_description.
+ISAPI_CONTENT_MGMT_RECORD_TRACKS: Final = (
+    "/ISAPI/ContentMgmt/record/tracks/{id}"
+)
+
 # ---- Device type strings returned by deviceInfo.deviceType ----
 # Used to route snapshot / recording endpoints to the right path
 # (IPC → /Streaming/channels/..., NVR → /ContentMgmt/InputProxy/...

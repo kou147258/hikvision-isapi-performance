@@ -55,6 +55,7 @@ from .const import (
     DEVICE_TYPE_IPCAMERA,
     DEVICE_TYPE_NETWORK_VIDEO_RECORDER,
     DOMAIN,
+    ISAPI_CONTENT_MGMT_RECORD_TRACKS,
     ISAPI_CONTENT_MGMT_SEARCH,
     ISAPI_CONTENT_MGMT_STORAGE,
     ISAPI_EVENT_NOTIFICATION_HTTP_HOSTS,
@@ -82,6 +83,20 @@ from . import dedup as _dedup
 from .isapi_client import ISAPIAuthError, ISAPIConnectionError, ISAPIClient, ISAPIError
 
 _LOGGER = logging.getLogger(__name__)
+
+# v0.9 batch 5: which stream tiers to probe record tracks for.
+#
+# Mirrors sensor.ACTIVE_TIERS, the main + sub scope the user chose. Kept as a
+# module constant rather than importing from sensor.py: coordinator is imported
+# BY the platforms, so importing a platform module here would create a cycle.
+# The duplication is deliberate and pinned by a test that reads both, so the
+# two cannot silently drift.
+#
+# Third/fourth stream are excluded for a second reason: capabilities maps only
+# tiers 1 and 2 to trackId suffixes, because /Streaming/channels uses "04" for
+# the third stream and no fleet capture proves record/tracks does the same.
+# Guessing "103" could return another channel's parameters.
+_TRACK_PROBE_TIERS: tuple[int, ...] = (1, 2)
 
 
 def entry_id_hint(coordinator: "HikvisionISAPICoordinator") -> str:
@@ -1677,6 +1692,28 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         # recorders get enable switches only.
         self.audio_config: dict[str, Any] = {}
         self._audio_probe_done = False
+        # v0.9 batch 5: stream parameters from record tracks, keyed by trackId
+        # ("101", "201", ...). This is the data source that fills the gap the
+        # user reported at the start: NVR channels showing no codec /
+        # resolution / bitrate, because /Streaming/channels 403s on the local
+        # NVR (DS-7708N-I4 V4.1.18). /ContentMgmt/record/tracks answers on all
+        # 12 devices.
+        #
+        # Probed once, NOT every refresh. These are static encoding settings,
+        # but reading them costs one request per channel per stream tier — 26
+        # extra requests per 30 s cycle on a 13-channel NVR, for values that
+        # only change if the user reconfigures the camera.
+        #
+        # The merge is deliberately asymmetric: streaming_channel_detail is
+        # rebuilt from scratch on every refresh, so the cached track values are
+        # re-applied each time to fill whatever the streaming endpoint left
+        # empty. fill_stream_gaps never overwrites a real streaming value, and
+        # never fills frame rate at all — the track's "framerate" is the
+        # recording write rate (0.64-2.08 fps on the IPCs, which record on
+        # events), not the encoding rate (20-25 fps). Two values under one name
+        # would be worse than the gap.
+        self.track_params: dict[str, dict[str, Any]] = {}
+        self._track_probe_done = False
         # v0.8: cross-entry duplicate detection (see dedup.py). Channel
         # ids on THIS device whose hardware is also configured as its own
         # entry — probed on the fleet: 9 of NVR 176.64's 13 channels have
@@ -2277,6 +2314,165 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
     def two_way_audio_raw(self) -> str:
         """Captured two-way audio XML, or "" when unavailable."""
         return self.audio_config.get("_raw_xml", "")
+
+    # ---- v0.9 batch 5: record-track stream parameters ----
+
+    async def async_probe_track_params(self) -> None:
+        """Probe record-track stream parameters once, per channel and tier.
+
+        Fills the gap the user reported at the start of this work: NVR channels
+        showing no codec / resolution / bitrate. ``/Streaming/channels`` returns
+        403 on the local NVR (DS-7708N-I4 V4.1.18), and the far-relay NVR
+        exposes only 604/704 for channels 6/7 — so v0.8 concluded there was no
+        data source. ``/ContentMgmt/record/tracks/{id}`` answers on all 12
+        fleet devices and carries those parameters in ``<Description>``.
+
+        Probed once rather than per refresh. These are static encoding
+        settings, but the cost is one request per channel per tier: 26 extra
+        requests per 30 s cycle on a 13-channel NVR, for values that only
+        change if the user reconfigures the camera.
+
+        Gated on ``channels`` like the image probe, since trackIds are derived
+        from channel numbers. Only the tiers in ``ACTIVE_TIERS`` (main + sub,
+        the scope the user chose) are requested; a third-stream suffix is not
+        mapped because no fleet capture proves record/tracks uses the same
+        "04" suffix that /Streaming/channels does, and guessing could return
+        another channel's parameters.
+
+        Failures are silent and per-track: a device that 403s, or a channel
+        with no track, simply leaves no cache entry — the entities stay
+        unknown exactly as they were before this batch, and the rest of the
+        device keeps working.
+        """
+        if self._track_probe_done:
+            return
+        self._track_probe_done = True
+
+        channel_ids = [
+            str(ch.get("id", "")).strip()
+            for ch in self.channels
+            if str(ch.get("id", "")).strip().isdigit()
+        ]
+        if not channel_ids:
+            return
+
+        wanted = [
+            _caps.track_id_for_channel(cid, tier)
+            for cid in channel_ids
+            for tier in _TRACK_PROBE_TIERS
+        ]
+        wanted = [t for t in wanted if t]
+        if not wanted:
+            return
+
+        probed = 0
+        try:
+            async with self._make_client() as client:
+                for track_id in wanted:
+                    if await self._probe_one_track(client, track_id):
+                        probed += 1
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            _LOGGER.info(
+                "%s record-track probe aborted (%s)", self._host, exc
+            )
+
+        if probed:
+            _LOGGER.info(
+                "%s record-track params probed for %d/%d track(s)",
+                self._host, probed, len(wanted),
+            )
+            # No listener wake here on purpose: this data is consumed by the
+            # next refresh's merge into streaming_channel_detail, which already
+            # wakes platforms. Waking here would publish an unchanged detail
+            # dict and cause a pointless entity re-render.
+
+    async def _probe_one_track(
+        self, client: ISAPIClient, track_id: str
+    ) -> bool:
+        """Fetch + cache one record track. Silent on 4xx."""
+        path = ISAPI_CONTENT_MGMT_RECORD_TRACKS.format(id=track_id)
+        try:
+            root = await client.get_xml(path)
+        except (ISAPIError, ISAPIAuthError, ISAPIConnectionError) as exc:
+            # Expected on channels with no recording configured, and on
+            # firmwares without the endpoint. Not a warning.
+            _LOGGER.debug(
+                "%s record track %s unavailable: %s",
+                self._host, track_id, exc,
+            )
+            return False
+
+        parsed = _caps.parse_track_description(root)
+        if parsed is None:
+            return False
+        self.track_params[track_id] = parsed
+        return True
+
+    def track_params_for_channel(
+        self, channel_id: Any, tier: int = 1
+    ) -> dict[str, Any] | None:
+        """Cached track parameters for one channel's one stream tier."""
+        track_id = _caps.track_id_for_channel(channel_id, tier)
+        if track_id is None:
+            return None
+        return self.track_params.get(track_id)
+
+    def apply_track_params(
+        self, streaming_detail: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Fill codec/resolution/bitrate gaps in per-channel streaming detail.
+
+        Called at the end of every refresh, because ``streaming_channel_detail``
+        is rebuilt from scratch each cycle while ``track_params`` is probed
+        once — without re-applying, the first refresh after the probe would
+        wipe the fill and the recorder entities would go back to unknown.
+
+        Only gaps are filled and frame rate is never touched; see
+        ``capabilities.fill_stream_gaps`` for the measured reasoning. The
+        top-level convenience keys (``video_codec`` etc., which mirror the first
+        channel) are refreshed afterwards so the device-level sensors stay
+        consistent with the per-channel ones.
+
+        Returns the dict mutated in place, or unchanged when there is nothing
+        cached — which is every device before the probe lands, and any device
+        whose tracks all 403.
+        """
+        if not self.track_params:
+            return streaming_detail
+        channels = streaming_detail.get("channels")
+        if not isinstance(channels, list) or not channels:
+            return streaming_detail
+
+        for ch in channels:
+            if not isinstance(ch, dict):
+                continue
+            # A stream's own id encodes its tier ("101" = channel 1 main).
+            # _stream_tier in sensor.py derives it the same way, but that
+            # helper needs the owning channel id, which NVRs report and some
+            # firmwares omit — so derive from the track id directly here,
+            # which is what the probe keyed the cache by.
+            stream_id = str(ch.get("id") or "").strip()
+            track = self.track_params.get(stream_id)
+            if track is None:
+                continue
+            filled = _caps.fill_stream_gaps(ch, track)
+            if filled is not ch:
+                ch.clear()
+                ch.update(filled)
+
+        # Keep the top-level mirrors in sync with the first channel, matching
+        # what _parse_streaming_detail produced originally.
+        first = channels[0]
+        if isinstance(first, dict):
+            for key in (
+                "video_codec",
+                "video_resolution",
+                "video_frame_rate",
+                "video_bitrate_kbps",
+            ):
+                if key in first:
+                    streaming_detail[key] = first[key]
+        return streaming_detail
 
     # ---- v0.8: cross-entry duplicate detection ----
 
@@ -2886,6 +3082,20 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         # (codec, resolution, frame rate, audio). Same XML feeds
         # both this and the bitrate dict above.
         streaming_channel_detail = _parse_streaming_detail(streaming_xml)
+        # v0.9 batch 5: fill codec/resolution/bitrate gaps from record tracks.
+        #
+        # Must run here, on every refresh, even though track_params is probed
+        # only once: _parse_streaming_detail rebuilds this dict from scratch
+        # each cycle, so a fill applied once would be wiped by the next refresh
+        # and the recorder entities would go back to unknown. Re-applying is
+        # cheap (a dict lookup per stream) and fill_stream_gaps never
+        # overwrites a value the streaming endpoint did report.
+        #
+        # Before the probe lands, track_params is empty and this is a no-op —
+        # which is also the behaviour on any device whose tracks all 403.
+        streaming_channel_detail = self.apply_track_params(
+            streaming_channel_detail
+        )
         # v0.6.19: device clock / NTP / timezone info.
         time_info = _parse_time(time_xml)
 

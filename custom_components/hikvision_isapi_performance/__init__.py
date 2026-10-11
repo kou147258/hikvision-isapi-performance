@@ -182,6 +182,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator.async_add_listener(_maybe_probe_two_way_audio)
 
+    # v0.9 batch 5: probe record-track stream parameters once. This is the
+    # data source that fills the codec / resolution / bitrate gap on the
+    # recorders, where /Streaming/channels 403s (DS-7708N-I4 V4.1.18).
+    #
+    # Gated on ``coordinator.channels`` like the image probe, because trackIds
+    # are derived from channel numbers ({channel}{tier:02d}) and there is
+    # nothing to request until the channel list lands.
+    #
+    # Idempotent via the coordinator's ``_track_probe_done`` latch. The merge
+    # into streaming_channel_detail happens inside every refresh, not here, so
+    # no listener wake is needed on probe completion — the next scheduled
+    # refresh publishes the filled values and wakes platforms itself.
+    def _maybe_probe_track_params() -> None:
+        if getattr(coordinator, "_hikvision_isapi_performance_track_probed", False):
+            return
+        if not coordinator.channels:
+            return
+        coordinator._hikvision_isapi_performance_track_probed = True  # type: ignore[attr-defined]
+        hass.async_create_task(
+            coordinator.async_probe_track_params(),
+            name="hikvision_isapi_performance.track_probe",
+        )
+
+    coordinator.async_add_listener(_maybe_probe_track_params)
+
     # Register the PTZ service if the device supports it. Capabilities
     # are populated by the first refresh — but we may not have them yet.
     # If we don't, defer to a one-shot listener that fires as soon as
