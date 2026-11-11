@@ -111,6 +111,9 @@ __all__ = [
     "fill_stream_gaps",
     "track_id_for_channel",
     "track_ids_for_channels",
+    # v0.9: strict inverse of track_id_for_channel, needed to synthesize
+    # channel entries from track data when /Streaming/channels is unavailable.
+    "channel_tier_from_track_id",
 ]
 
 # Search window for recording-segment queries. Kept short on purpose:
@@ -1875,3 +1878,52 @@ def track_ids_for_channels(
         if tid is not None:
             out.append(tid)
     return out
+
+
+# Reverse of _TRACK_TIER_SUFFIX. Built from it rather than written out again so
+# the two cannot drift (a test also pins the round-trip).
+_TRACK_SUFFIX_TO_TIER: dict[str, int] = {
+    suffix: tier for tier, suffix in _TRACK_TIER_SUFFIX.items()
+}
+
+
+def channel_tier_from_track_id(track_id: Any) -> tuple[str, int] | None:
+    """Split a record-track id back into ``(channel_id, tier)``.
+
+    Exact inverse of :func:`track_id_for_channel`: ``"101" → ("1", 1)``,
+    ``"1302" → ("13", 2)``. Needed when the streaming endpoint is unavailable
+    and channel entries must be synthesized from track data — sensor.py matches
+    a stream to its channel by the same ``{channel}{tier:02d}`` convention
+    (see ``_tier_id_candidates``), so a synthesized entry has to carry an id
+    that lookup can resolve.
+
+    Returns None rather than guessing when the id cannot be a track id this
+    integration would have generated:
+      * not all digits, or shorter than channel + 2-digit suffix
+      * the last two digits are not a mapped tier suffix ("03"/"04" are
+        unmapped for the same reason ``track_id_for_channel`` refuses tier 3/4:
+        no fleet capture proves record/tracks uses streaming's "04" spelling,
+        and guessing could attribute another channel's parameters)
+      * the channel part has a leading zero, so it is not what the forward
+        function would have produced
+
+    The last case is enforced by round-tripping through
+    ``track_id_for_channel`` instead of hand-checking, which keeps this the
+    *strict* inverse: anything the forward function would not emit is rejected
+    here, so a synthesized entry can never disagree with a real one.
+    """
+    text = "" if track_id is None else str(track_id).strip()
+    if not text.isdigit() or len(text) < 3:
+        return None
+    suffix = text[-2:]
+    tier = _TRACK_SUFFIX_TO_TIER.get(suffix)
+    if tier is None:
+        return None
+    channel_part = text[:-2]
+    if not channel_part or int(channel_part) < 1:
+        return None
+    if track_id_for_channel(channel_part, tier) != text:
+        # e.g. "0101": parses as channel 1 + suffix "01", but the forward
+        # function would have produced "101". Not ours to interpret.
+        return None
+    return channel_part, tier

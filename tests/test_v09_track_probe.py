@@ -461,17 +461,37 @@ def test_apply_updates_top_level_mirrors():
 
 
 def test_apply_survives_malformed_detail():
-    """detail 结构异常时不得抛——refresh 里任何异常都会让整个设备不可用。"""
+    """detail 结构异常时不得抛——refresh 里任何异常都会让整个设备不可用。
+
+    注意 ``{"channels": []}`` 不在此列：v0.9 起它是「streaming 端点不可用」
+    的合法形态（176.65 的真实输入），会触发 track 合成而非原样返回。
+    见 test_synthesize_when_streaming_channels_empty。
+    """
     c = _make_coord()
     c.track_params = {"101": {"codec": "H.264-BP"}}
     assert c.apply_track_params({}) == {}
-    assert c.apply_track_params({"channels": []}) == {"channels": []}
     assert c.apply_track_params({"channels": [None, "x"]}) == {
         "channels": [None, "x"]
     }
     assert c.apply_track_params({"channels": [{"no_id": 1}]}) == {
         "channels": [{"no_id": 1}]
     }
+
+
+def test_apply_channels_empty_without_known_channels_is_noop():
+    """``channels == []`` 但 coordinator 不知道任何通道 → 不合成。
+
+    合成只认 ``self.channels`` 里真实存在的通道，宁可保持 unknown 也不凭
+    track 缓存凭空造通道（探测的 id 本来就由 self.channels 派生，生产上
+    不会走到这里；这是对脏缓存的防御）。
+    """
+    c = _make_coord(channels=[])
+    c.track_params = {
+        "101": cap.parse_track_description(
+            ET.fromstring(_strip_xmlns(_fixture_xml("10.18.176.65", "101")))
+        )
+    }
+    assert c.apply_track_params({"channels": []}) == {"channels": []}
 
 
 @pytest.mark.asyncio
@@ -530,3 +550,256 @@ def test_apply_is_idempotent_on_already_filled_detail():
     once = c.apply_track_params(detail)
     twice = c.apply_track_params(once)
     assert once == twice
+
+
+# ── 5. 合成：streaming 端点整体不可用时，用 tracks 造出通道条目 ─────────
+#
+# 176.65（DS-7708N-I4 V4.1.18）的实测形态：
+#   * /Streaming/channels 返回 403 → _parse_streaming_detail(None) 产出
+#     empty dict：键齐全但 channels == []
+#   * /ContentMgmt/record/tracks/{101,201} 正常返回，Description 里有
+#     codecType=H.264-BP,resolution=3840x2160,bitrate=16384 kbps
+#
+# 修复前的 apply_track_params 在 channels 为空时提前返回，track 数据
+# 无处可填 → 8 个通道的编码/分辨率/码率实体全部永久 unknown。
+# 这正是用户最初报的「NVR 显示不出编码/分辨率/码率」在 176.65 上的成因。
+#
+# 修复：streaming 无通道但 track_params 有数据时，按 track_id 反推
+# (channel_id, tier) 合成通道条目。合成复用 fill_stream_gaps（建只含 id
+# 的骨架喂给它），因此字段映射、宽高派生、「帧率绝不填补」全部与既有
+# 路径一致，不需要第二套规则。
+
+
+def _empty_streaming_detail() -> dict[str, Any]:
+    """_parse_streaming_detail(None) 的输出：键齐全、channels 为空。"""
+    return {
+        "first_channel_id": None,
+        "video_codec": None,
+        "video_resolution": None,
+        "video_frame_rate": None,
+        "video_bitrate_kbps": None,
+        "video_resolution_width": None,
+        "video_resolution_height": None,
+        "video_input_channel_id": None,
+        "audio_codec": None,
+        "channels": [],
+    }
+
+
+def _coord_with_65_tracks(channels: int = 8):
+    """176.65 场景：8 通道、track 101/201 可用、streaming 端点 403。"""
+    c = _make_coord(
+        channels=[{"id": str(i), "name": f"ch{i}"} for i in range(1, channels + 1)]
+    )
+    c.track_params = {
+        t: cap.parse_track_description(
+            ET.fromstring(_strip_xmlns(_fixture_xml("10.18.176.65", t)))
+        )
+        for t in ("101", "201")
+    }
+    return c
+
+
+def test_synthesize_when_streaming_channels_empty():
+    """核心场景：176.65 的 streaming detail 为空，但 track 有数据。"""
+    c = _coord_with_65_tracks()
+    assert c.track_params["101"]["codec"] == "H.264-BP"
+
+    out = c.apply_track_params(_empty_streaming_detail())
+    by_id = {ch["id"]: ch for ch in out["channels"]}
+
+    assert "101" in by_id, f"未合成 101，实得 {sorted(by_id)}"
+    assert by_id["101"]["video_codec"] == "H.264-BP"
+    assert by_id["101"]["video_resolution"] == "3840x2160"
+    assert by_id["101"]["video_bitrate_kbps"] == 16384
+
+    assert "201" in by_id
+    assert by_id["201"]["video_resolution"] == "1696x1696"
+    assert by_id["201"]["video_bitrate_kbps"] == 2048
+
+
+def test_synthesized_entries_are_readable_by_sensor():
+    """端到端：合成的条目必须能被 sensor 的 value_fn 真正读到。
+
+    这是本次修复最容易「看起来对了却没效果」的地方 —— 合成条目的字段
+    形状若与 sensor._channel_tier_field 的匹配策略不合，实体照样 unknown。
+    该函数按三种策略匹配（owner+tier / {channel}{tier} id 约定 / IPC 裸 id），
+    这里同时钉住主码流与子码流、以及两个不同通道。
+    """
+    c = _coord_with_65_tracks()
+    out = c.apply_track_params(_empty_streaming_detail())
+
+    class _Data:
+        streaming_channel_detail = out
+
+    data = _Data()
+
+    # 通道 1 主码流：编码 / 分辨率 / 码率
+    assert sensor_mod._channel_tier_field("1", 1, "video_codec")(data) == "H.264-BP"
+    assert sensor_mod._channel_tier_field("1", 1, "video_resolution")(data) == "3840x2160"
+    assert sensor_mod._channel_tier_field("1", 1, "video_bitrate_kbps")(data) == 16384
+
+    # 通道 2 主码流：必须是它自己的值，不能串到通道 1
+    assert sensor_mod._channel_tier_field("2", 1, "video_resolution")(data) == "1696x1696"
+    assert sensor_mod._channel_tier_field("2", 1, "video_bitrate_kbps")(data) == 2048
+
+    # 通道 3 没有 track → 必须仍是 None，不得借用别的通道
+    assert sensor_mod._channel_tier_field("3", 1, "video_codec")(data) is None
+
+
+def test_synthesize_maps_track_id_to_channel_and_tier():
+    """track_id 反推 (channel, tier)：末两位是 tier，其余是通道号。
+
+    13 通道 NVR 的 "1301" 必须归到通道 13 主码流，而不是通道 1 的 tier 301。
+    """
+    c = _make_coord(channels=[{"id": str(i), "name": f"ch{i}"} for i in range(1, 14)])
+    track = cap.parse_track_description(
+        ET.fromstring(_strip_xmlns(_fixture_xml("10.18.176.64", "101")))
+    )
+    c.track_params = {"1301": track, "1302": track}
+
+    out = c.apply_track_params(_empty_streaming_detail())
+
+    class _Data:
+        streaming_channel_detail = out
+
+    data = _Data()
+    assert sensor_mod._channel_tier_field("13", 1, "video_codec")(data) == "H.264-BP"
+    assert sensor_mod._channel_tier_field("13", 2, "video_codec")(data) == "H.264-BP"
+    # 通道 1 不得拿到通道 13 的数据
+    assert sensor_mod._channel_tier_field("1", 1, "video_codec")(data) is None
+
+
+def test_synthesize_never_fills_frame_rate():
+    """帧率纪律对合成条目同样生效。
+
+    176.65 的 track framerate 是 25.0 / 15.0（录像写入帧率），
+    绝不能当成编码帧率填进「帧率」实体 —— 与 test_apply_never_fills_frame_rate
+    同一条纪律，只是数据路径换成了合成。
+    """
+    c = _coord_with_65_tracks()
+    assert c.track_params["101"]["frame_rate"] == 25.0
+
+    out = c.apply_track_params(_empty_streaming_detail())
+    by_id = {ch["id"]: ch for ch in out["channels"]}
+
+    assert by_id["101"]["video_frame_rate"] is None
+    assert by_id["201"]["video_frame_rate"] is None
+    # 其余字段确实补上了（证明不是整体没填）
+    assert by_id["101"]["video_codec"] == "H.264-BP"
+
+
+def test_synthesize_derives_width_and_height():
+    """分辨率被合成时，宽高必须一并派生（逐通道传感器分别读这三个键）。"""
+    c = _coord_with_65_tracks()
+    out = c.apply_track_params(_empty_streaming_detail())
+    by_id = {ch["id"]: ch for ch in out["channels"]}
+
+    assert by_id["101"]["video_resolution_width"] == 3840
+    assert by_id["101"]["video_resolution_height"] == 2160
+    assert by_id["201"]["video_resolution_width"] == 1696
+    assert by_id["201"]["video_resolution_height"] == 1696
+
+
+def test_synthesize_updates_top_level_mirrors():
+    """顶层便捷键也要同步，否则设备级实体与逐通道实体不一致。"""
+    c = _coord_with_65_tracks()
+    out = c.apply_track_params(_empty_streaming_detail())
+
+    assert out["video_codec"] == "H.264-BP"
+    assert out["video_resolution"] == "3840x2160"
+    assert out["video_bitrate_kbps"] == 16384
+
+
+def test_synthesize_noop_without_channels_key():
+    """畸形输入 {} 不得被合成 —— 保留原有的防崩溃保护。
+
+    真实流程里 apply_track_params 收到的永远是 _parse_streaming_detail 的
+    输出（键齐全，403 时 channels=[]），不会是完全空的 {}。对 {} 保持原样
+    返回，避免把「结构异常」误当成「设备无通道」而凭空造实体。
+    """
+    c = _coord_with_65_tracks()
+    assert c.apply_track_params({}) == {}
+
+
+def test_synthesize_preserves_malformed_channel_entries():
+    """channels 里的畸形条目不得被破坏，也不得触发合成。"""
+    c = _coord_with_65_tracks()
+    weird = {"channels": [None, "x"]}
+    assert c.apply_track_params(weird) == {"channels": [None, "x"]}
+
+    no_id = {"channels": [{"no_id": 1}]}
+    out = c.apply_track_params(no_id)
+    # 原有条目必须原样保留
+    assert out["channels"][0] == {"no_id": 1}
+
+
+def test_no_synthesis_when_streaming_channels_present():
+    """channels 非空时【只填补、绝不合成】——176.64 这类两源都在的设备。
+
+    这是与「channels 为空才合成」互补的另一半语义，也是最容易写错的地方：
+    若不加此约束，176.64（streaming 有 35 条流、track 有 24 条）会被凭空造出
+    streaming 端点根本没报的通道，产生本不该存在的实体。
+
+    正确行为：streaming 报了什么通道，就只有什么通道；track 只负责往
+    已存在的通道里补 codec/resolution/bitrate，不负责发明通道。
+    """
+    c = _coord_with_65_tracks()
+    detail = _empty_streaming_detail()
+    detail["channels"] = [{
+        "id": "101",
+        "video_codec": None,
+        "video_resolution": None,
+        "video_frame_rate": None,
+        "video_bitrate_kbps": None,
+    }]
+
+    out = c.apply_track_params(detail)
+    ids = [ch.get("id") for ch in out["channels"] if isinstance(ch, dict)]
+
+    # 已有的 101 被填补，且没有被复制
+    assert ids.count("101") == 1, f"101 被重复: {ids}"
+    assert out["channels"][0]["video_codec"] == "H.264-BP"
+    # 201 虽有 track 数据，但 streaming 没报这个通道 → 绝不合成
+    assert "201" not in ids, f"不应凭空造出 streaming 未报的通道: {ids}"
+
+
+def test_synthesize_is_idempotent():
+    """连续两轮合并结果相同（refresh 可能被并发触发，且每轮都要重合并）。"""
+    c = _coord_with_65_tracks()
+    once = c.apply_track_params(_empty_streaming_detail())
+    twice = c.apply_track_params(once)
+    assert once == twice
+    ids = [ch["id"] for ch in twice["channels"]]
+    assert len(ids) == len(set(ids)), f"第二轮出现重复: {ids}"
+
+
+@pytest.mark.asyncio
+async def test_refresh_reapplies_synthesis_every_cycle():
+    """176.65 的真实循环：streaming 每轮都是空的，合成必须每轮重现。
+
+    这是修复能否落地的关键 —— streaming_channel_detail 每轮由
+    _parse_streaming_detail 从头重建（对 403 设备永远是空的），
+    若合成只做一次，第二轮刷新就会把结果冲掉，实体退回 unknown，
+    而且只在第二次刷新后才出现，极难复现。
+    """
+    routes = {
+        ISAPI_CONTENT_MGMT_RECORD_TRACKS.format(id=t):
+            _fixture_xml("10.18.176.65", t)
+        for t in ("101", "201")
+    }
+    c = _make_coord(
+        _FakeClient(routes),
+        channels=[{"id": str(i), "name": f"ch{i}"} for i in range(1, 9)],
+    )
+    await c.async_probe_track_params()
+    assert c.track_params, "176.65 的 track 探测失败"
+
+    for cycle in (1, 2, 3):
+        out = c.apply_track_params(_empty_streaming_detail())
+        by_id = {ch["id"]: ch for ch in out["channels"] if isinstance(ch, dict)}
+        assert "101" in by_id, f"第 {cycle} 轮合成丢失"
+        assert by_id["101"]["video_codec"] == "H.264-BP", f"第 {cycle} 轮编码丢失"
+        assert by_id["101"]["video_resolution"] == "3840x2160", f"第 {cycle} 轮分辨率丢失"
+        assert by_id["101"]["video_bitrate_kbps"] == 16384, f"第 {cycle} 轮码率丢失"
+        assert out["video_codec"] == "H.264-BP", f"第 {cycle} 轮顶层键丢失"

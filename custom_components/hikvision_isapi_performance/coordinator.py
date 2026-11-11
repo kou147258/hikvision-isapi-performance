@@ -2417,6 +2417,73 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
             return None
         return self.track_params.get(track_id)
 
+    def _synthesize_channels_from_tracks(self) -> list[dict[str, Any]]:
+        """Build streaming-detail channel entries from cached track params.
+
+        Used only when ``/Streaming/channels`` gave us nothing (see
+        ``apply_track_params``). The track cache is then the only source of
+        codec / resolution / bitrate, and with no entries to fill, sensor.py
+        has nothing to read and every per-channel entity renders unknown.
+
+        Each entry is an id-only skeleton handed to ``fill_stream_gaps``, so
+        the field mapping, the width/height derivation from ``WxH``, and the
+        rule that frame rate is never taken from a track all come from the same
+        already-tested path as the normal fill — a synthesized entry cannot
+        disagree with a filled one.
+
+        Ordering is ``(channel number, tier)`` rather than by track-id string,
+        because ids do not sort numerically ("1301" < "201"). Entry 0 then ends
+        up being channel 1's main stream when present, matching what
+        ``_parse_streaming_detail`` produces — which matters because the
+        top-level convenience mirrors are copied from entry 0.
+
+        Restricted to channels the device actually reports in ``self.channels``,
+        so a stale or foreign track id cannot conjure a channel that does not
+        exist. With no known channels this returns [] rather than trusting the
+        cache alone: the probe derives its ids from ``self.channels``, so in
+        production this cannot differ, and refusing to guess is the same
+        posture the rest of this batch takes.
+        """
+        known = {
+            str(ch.get("id", "")).strip()
+            for ch in (self.channels or [])
+            if isinstance(ch, dict)
+        }
+        known.discard("")
+        if not known:
+            return []
+
+        keyed: list[tuple[int, int, str, dict[str, Any]]] = []
+        for track_id, track in self.track_params.items():
+            parsed = _caps.channel_tier_from_track_id(track_id)
+            if parsed is None:
+                continue
+            channel_id, tier = parsed
+            if channel_id not in known:
+                continue
+            keyed.append((int(channel_id), tier, track_id, track))
+
+        keyed.sort(key=lambda item: (item[0], item[1]))
+
+        out: list[dict[str, Any]] = []
+        for _cid, _tier, track_id, track in keyed:
+            # Skeleton carries only the id; fill_stream_gaps supplies the rest
+            # using the same keys _channel_summary produces.
+            skeleton: dict[str, Any] = {
+                "id": track_id,
+                "video_codec": None,
+                "video_resolution": None,
+                "video_resolution_width": None,
+                "video_resolution_height": None,
+                "video_frame_rate": None,
+                "video_bitrate_kbps": None,
+                "video_input_channel_id": None,
+                "dyn_video_input_channel_id": None,
+                "audio_codec": None,
+            }
+            out.append(_caps.fill_stream_gaps(skeleton, track))
+        return out
+
     def apply_track_params(
         self, streaming_detail: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2436,12 +2503,53 @@ class HikvisionISAPICoordinator(DataUpdateCoordinator[HikvisionISAPIData]):
         Returns the dict mutated in place, or unchanged when there is nothing
         cached — which is every device before the probe lands, and any device
         whose tracks all 403.
+
+        v0.9 — synthesis when the streaming endpoint is unavailable
+        -----------------------------------------------------------
+        ``channels == []`` is not an error, it is 176.65's real shape:
+        DS-7708N-I4 V4.1.18 returns 403 on ``/Streaming/channels``, so
+        ``_parse_streaming_detail(None)`` yields the empty dict, while
+        ``/ContentMgmt/record/tracks/{101,201}`` answers fine with
+        ``codecType=H.264-BP,resolution=3840x2160,bitrate=16384 kbps``.
+        Filling only pre-existing entries left that data with nowhere to go,
+        so all 8 channels' codec/resolution/bitrate entities stayed unknown —
+        exactly the gap batch 5 set out to close.
+
+        So when ``channels`` is empty, entries are synthesized from the track
+        cache instead. Synthesis is deliberately narrow:
+
+        * only when ``channels`` is an **empty list**. A non-empty list means
+          the streaming endpoint did report streams, and inventing channels it
+          never mentioned would create entities for streams that may not exist
+          (176.64 reports 35 streams but has only 24 tracks — it must be
+          filled, never synthesized).
+        * only for channels that really exist in ``self.channels``, so a stale
+          or foreign track id cannot conjure a phantom channel.
+        * via :func:`capabilities.fill_stream_gaps` on an id-only skeleton, so
+          field mapping, width/height derivation and the "never fill frame
+          rate" rule are the same code path as the fill case — not a second set
+          of rules that could drift.
+        * ``"channels" in streaming_detail`` is required. A bare ``{}`` is
+          malformed input, not "device reported no streams", and must pass
+          through untouched (``apply_track_params`` runs inside refresh, where
+          any surprise shape should degrade, not raise).
         """
         if not self.track_params:
             return streaming_detail
-        channels = streaming_detail.get("channels")
-        if not isinstance(channels, list) or not channels:
+        if not isinstance(streaming_detail, dict):
             return streaming_detail
+        if "channels" not in streaming_detail:
+            return streaming_detail
+        channels = streaming_detail.get("channels")
+        if not isinstance(channels, list):
+            return streaming_detail
+
+        if not channels:
+            synthesized = self._synthesize_channels_from_tracks()
+            if not synthesized:
+                return streaming_detail
+            streaming_detail["channels"] = synthesized
+            channels = synthesized
 
         for ch in channels:
             if not isinstance(ch, dict):

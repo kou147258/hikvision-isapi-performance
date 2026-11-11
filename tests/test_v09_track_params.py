@@ -418,3 +418,73 @@ def test_track_ids_for_channels_covers_fleet_tracks():
 def test_track_ids_for_channels_skips_unusable_ids():
     out = cap.track_ids_for_channels(["1", "abc", "", "2"], tier=1)
     assert out == ["101", "201"]
+
+
+# ── trackId → (channel, tier) 逆运算 ────────────────────────────────
+#
+# 合成通道条目（176.65 场景）需要从 trackId 反推它属于哪个通道的哪个码流，
+# 才能让 sensor 的 _channel_tier_field 按 {channel}{tier} 约定匹配到它。
+# 该函数必须是 track_id_for_channel 的严格逆运算 —— 两边用同一套约定，
+# 任何一侧改动都要由下面的互逆测试抓到。
+
+
+def test_channel_tier_from_track_id_main_and_sub():
+    assert cap.channel_tier_from_track_id("101") == ("1", 1)
+    assert cap.channel_tier_from_track_id("102") == ("1", 2)
+    assert cap.channel_tier_from_track_id("201") == ("2", 1)
+    assert cap.channel_tier_from_track_id("202") == ("2", 2)
+
+
+def test_channel_tier_from_track_id_multi_digit_channel():
+    """13 通道 NVR：末两位是 tier，其余是通道号。
+
+    "1301" 必须是通道 13 主码流，绝不能被解析成通道 1 的什么 tier 301，
+    也不能是通道 130 的 tier 1 —— 后缀固定两位是这套约定无歧义的前提。
+    """
+    assert cap.channel_tier_from_track_id("1301") == ("13", 1)
+    assert cap.channel_tier_from_track_id("1302") == ("13", 2)
+    assert cap.channel_tier_from_track_id("1201") == ("12", 1)
+
+
+def test_channel_tier_is_exact_inverse_of_track_id_for_channel():
+    """与正向函数严格互逆：对所有合法 (channel, tier) 往返一致。"""
+    for cid in ("1", "2", "3", "8", "9", "10", "13", "31", "32"):
+        for tier in (1, 2):
+            tid = cap.track_id_for_channel(cid, tier)
+            assert tid is not None, (cid, tier)
+            assert cap.channel_tier_from_track_id(tid) == (str(int(cid)), tier), (
+                cid, tier, tid
+            )
+
+
+def test_channel_tier_rejects_unmapped_tier_suffix():
+    """第三/第四码流后缀一律 None，与正向函数同样拒绝。
+
+    正向 track_id_for_channel 对 tier=3/4 返回 None（无实测证据，猜测会读到
+    别的通道数据）；逆向对 "103"/"104" 也必须返回 None，否则会为一个
+    正向根本不会生成的 id 凭空合成通道。
+    """
+    assert cap.channel_tier_from_track_id("103") is None
+    assert cap.channel_tier_from_track_id("104") is None
+    assert cap.channel_tier_from_track_id("1303") is None
+    assert cap.channel_tier_from_track_id("100") is None
+    assert cap.channel_tier_from_track_id("109") is None
+
+
+def test_channel_tier_rejects_malformed_ids():
+    assert cap.channel_tier_from_track_id(None) is None
+    assert cap.channel_tier_from_track_id("") is None
+    assert cap.channel_tier_from_track_id("abc") is None
+    assert cap.channel_tier_from_track_id("1") is None      # 短于后缀
+    assert cap.channel_tier_from_track_id("01") is None     # 无通道号
+    # "0101" 的后缀合法（"01"→主码流）、通道段也能解析成 1，但正向函数
+    # 产出的是 f"{int(text)}{suffix}"，通道段永无前导零 → "0101" 不在其值域。
+    # 拒绝它才能让本函数是【严格】逆运算，而不是宽松解析。
+    assert cap.channel_tier_from_track_id("0101") is None
+    assert cap.channel_tier_from_track_id("10.1") is None
+
+
+def test_channel_tier_accepts_int_input():
+    """调用方可能传 int（与 track_id_for_channel 同样宽容）。"""
+    assert cap.channel_tier_from_track_id(101) == ("1", 1)
+    assert cap.channel_tier_from_track_id(1301) == ("13", 1)
